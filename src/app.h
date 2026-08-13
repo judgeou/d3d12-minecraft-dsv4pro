@@ -1,0 +1,49 @@
+#pragma once
+#include "common.h"
+#include "d3d12_core.h"
+#include "renderer.h"
+#include "world.h"
+#include "player.h"
+
+class App {
+public:
+    bool Init(HINSTANCE hInst, int nCmdShow, int width, int height,
+              bool screenshotMode, const char* screenshotPath, uint32_t seed);
+    int Run();
+    void Shutdown();
+
+    // Window / input hooks.
+    void OnRawMouse(LONG dx, LONG dy) { mouseDX += dx; mouseDY += dy; }
+    void OnWheel(short delta) { wheelDelta += delta; }
+    void RequestExit() { running = false; }
+
+private:
+    void BuildScene(SceneState& sc);
+    void HandleInput();
+    void Tick();
+    void RunScreenshot();
+
+    static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+
+    HWND hwnd = nullptr;
+    bool screenshotMode = false;
+    std::string screenshotPath;
+    int width = 1280, height = 720;
+
+    World world;
+    Player player;
+    Renderer renderer;
+
+    InputState input;
+    uint8_t hotbar[9] = { B_Grass, B_Dirt, B_Stone, B_Cobblestone, B_Planks,
+                          B_LogOak, B_LeavesOak, B_Glass, B_Sand };
+    int hotbarSlot = 0;
+    float dayTime = 0.24f;
+
+    float mouseDX = 0.0f, mouseDY = 0.0f;
+    int wheelDelta = 0;
+    bool prevL = false, prevR = false, prevF = false;
+    bool running = true;
+
+    LARGE_INTEGER perfFreq{}, lastTime{};
+};

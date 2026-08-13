@@ -1,0 +1,384 @@
+#include "renderer.h"
+#include "shaders.h"
+#include "texture_atlas.h"
+
+void ComputeSky(float time, SceneState& s) {
+    s.time = time;
+    float angle = time * 2.0f * (float)M_PI;
+    float3 sun = Normalize({ cosf(angle), sinf(angle), 0.35f });
+    s.sunDir = sun;
+    float day = Clamp(sun.y * 1.6f, 0.0f, 1.0f);
+    s.sunIntensity = day;
+
+    float3 dayZenith = { 0.35f, 0.60f, 1.00f };
+    float3 dayHorizon = { 0.78f, 0.87f, 1.00f };
+    float3 nightZenith = { 0.015f, 0.02f, 0.07f };
+    float3 nightHorizon = { 0.06f, 0.07f, 0.14f };
+    s.skyZenith = Lerp(nightZenith, dayZenith, day);
+    s.skyHorizon = Lerp(nightHorizon, dayHorizon, day);
+
+    float3 warm = { 1.0f, 0.55f, 0.25f };
+    float3 white = { 1.0f, 0.97f, 0.92f };
+    s.sunColor = Lerp(warm, white, Clamp(sun.y * 2.5f, 0.0f, 1.0f));
+
+    s.fogColor = s.skyHorizon;
+    float3 dayAmb = { 0.42f, 0.47f, 0.58f };
+    float3 nightAmb = { 0.07f, 0.08f, 0.13f };
+    s.ambient = Lerp(nightAmb, dayAmb, day);
+}
+
+namespace {
+
+ComPtr<ID3DBlob> CompileShader(const char* entry, const char* target) {
+    ComPtr<ID3DBlob> code, err;
+    HRESULT hr = D3DCompile(kShaderSource, strlen(kShaderSource), "embedded", nullptr, nullptr,
+                            entry, target, 0, 0, &code, &err);
+    if (FAILED(hr)) {
+        if (err) {
+            char buf[2048];
+            snprintf(buf, sizeof(buf), "Shader %s failed:\n%.1500s", entry, (const char*)err->GetBufferPointer());
+            MessageBoxA(nullptr, buf, "Shader compile error", MB_ICONERROR);
+        }
+        ThrowIfFailed(hr, entry);
+    }
+    return code;
+}
+
+ComPtr<ID3D12PipelineState> MakePso(
+    ID3D12RootSignature* rs, ID3DBlob* vs, ID3DBlob* ps,
+    const D3D12_INPUT_ELEMENT_DESC* layout, UINT nLayout,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE topo,
+    const D3D12_BLEND_DESC& blend, bool depthWrite, D3D12_COMPARISON_FUNC depthFunc,
+    bool depthEnable = true)
+{
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
+    d.pRootSignature = rs;
+    d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+    d.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    d.BlendState = blend;
+    d.SampleMask = UINT_MAX;
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    d.RasterizerState.FrontCounterClockwise = FALSE;
+    d.RasterizerState.DepthClipEnable = TRUE;
+    d.DepthStencilState.DepthEnable = depthEnable;
+    d.DepthStencilState.DepthWriteMask = depthWrite ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+    d.DepthStencilState.DepthFunc = depthFunc;
+    d.DepthStencilState.StencilEnable = FALSE;
+    d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    d.InputLayout = { layout, nLayout };
+    d.PrimitiveTopologyType = topo;
+    d.NumRenderTargets = 1;
+    d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = 1;
+
+    ComPtr<ID3D12PipelineState> pso;
+    CHECK_HR(g_gpu.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)));
+    return pso;
+}
+
+D3D12_BLEND_DESC OpaqueBlend() {
+    D3D12_BLEND_DESC b = {};
+    b.AlphaToCoverageEnable = FALSE;
+    b.IndependentBlendEnable = FALSE;
+    b.RenderTarget[0].BlendEnable = FALSE;
+    b.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    return b;
+}
+
+D3D12_BLEND_DESC AlphaBlend() {
+    D3D12_BLEND_DESC b = {};
+    b.AlphaToCoverageEnable = FALSE;
+    b.IndependentBlendEnable = FALSE;
+    b.RenderTarget[0].BlendEnable = TRUE;
+    b.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+    b.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+    b.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+    b.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+    b.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+    b.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    b.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    return b;
+}
+
+} // namespace
+
+void Renderer::Init() {
+    // Generate the procedural atlas and upload it.
+    g_atlas.Generate();
+    g_gpu.UploadTexture(g_gpu.atlasTex, g_atlas.mips, TextureAtlas::WIDTH, TextureAtlas::HEIGHT, DXGI_FORMAT_R8G8B8A8_UNORM);
+    g_gpu.CreateAtlasSrv();
+
+    ComPtr<ID3DBlob> vsWorld = CompileShader("VSMain_World", "vs_5_0");
+    ComPtr<ID3DBlob> psWorld = CompileShader("PSMain_World", "ps_5_0");
+    ComPtr<ID3DBlob> psCutout = CompileShader("PSMain_Cutout", "ps_5_0");
+    ComPtr<ID3DBlob> psWater = CompileShader("PSMain_Water", "ps_5_0");
+    ComPtr<ID3DBlob> vsSky = CompileShader("VSMain_Sky", "vs_5_0");
+    ComPtr<ID3DBlob> psSky = CompileShader("PSMain_Sky", "ps_5_0");
+    ComPtr<ID3DBlob> vsHL = CompileShader("VSMain_Highlight", "vs_5_0");
+    ComPtr<ID3DBlob> psHL = CompileShader("PSMain_Highlight", "ps_5_0");
+    ComPtr<ID3DBlob> vsUI = CompileShader("VSMain_UI", "vs_5_0");
+    ComPtr<ID3DBlob> psUI = CompileShader("PSMain_UI", "ps_5_0");
+
+    ID3D12RootSignature* rs = g_gpu.rootSignature.Get();
+
+    D3D12_INPUT_ELEMENT_DESC worldLayout[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "COLOR", 0, DXGI_FORMAT_R32_FLOAT, 0, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    };
+    D3D12_INPUT_ELEMENT_DESC hlLayout[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    };
+    D3D12_INPUT_ELEMENT_DESC uiLayout[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    };
+
+    psoOpaque = MakePso(rs, vsWorld.Get(), psWorld.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
+    psoCutout = MakePso(rs, vsWorld.Get(), psCutout.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
+    psoTranslucent = MakePso(rs, vsWorld.Get(), psWater.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
+    psoSky = MakePso(rs, vsSky.Get(), psSky.Get(), nullptr, 0,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS);
+    psoHighlight = MakePso(rs, vsHL.Get(), psHL.Get(), hlLayout, 1,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS);
+    psoUI = MakePso(rs, vsUI.Get(), psUI.Get(), uiLayout, 2,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, false);
+
+    // Highlight line cube (upload heap, static).
+    {
+        const float e = 0.004f;
+        float mn = -e, mx = 1.0f + e;
+        float3 corners[8] = {
+            {mn,mn,mn},{mx,mn,mn},{mx,mx,mn},{mn,mx,mn},
+            {mn,mn,mx},{mx,mn,mx},{mx,mx,mx},{mn,mx,mx},
+        };
+        int edges[12][2] = {
+            {0,1},{1,2},{2,3},{3,0},
+            {4,5},{5,6},{6,7},{7,4},
+            {0,4},{1,5},{2,6},{3,7},
+        };
+        float3 lines[24];
+        for (int i = 0; i < 12; i++) {
+            lines[i * 2 + 0] = corners[edges[i][0]];
+            lines[i * 2 + 1] = corners[edges[i][1]];
+        }
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        hp.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+        hp.CreationNodeMask = 1; hp.VisibleNodeMask = 1;
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = sizeof(lines); rd.Height = 1; rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        CHECK_HR(g_gpu.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&highlightVB)));
+        void* p = nullptr;
+        CHECK_HR(highlightVB->Map(0, nullptr, &p));
+        memcpy(p, lines, sizeof(lines));
+        highlightVB->Unmap(0, nullptr);
+        highlightVBV.BufferLocation = highlightVB->GetGPUVirtualAddress();
+        highlightVBV.StrideInBytes = sizeof(float3);
+        highlightVBV.SizeInBytes = sizeof(lines);
+    }
+
+    CreateUiBuffers();
+}
+
+void Renderer::CreateUiBuffers() {
+    uiCapacity = 16384;
+    UINT64 size = (UINT64)uiCapacity * sizeof(UIVertex);
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+    hp.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    hp.CreationNodeMask = 1; hp.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = size; rd.Height = 1; rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    for (int i = 0; i < GpuContext::kFrameCount; i++) {
+        CHECK_HR(g_gpu.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uiVB[i])));
+        CHECK_HR(uiVB[i]->Map(0, nullptr, (void**)&uiData[i]));
+    }
+}
+
+void Renderer::Render(World& world, const SceneState& sc, const HitResult& hit,
+                      int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
+    auto* cmd = g_gpu.cmdList.Get();
+    int fi = g_gpu.frameIndex;
+    UINT w = g_gpu.width, h = g_gpu.height;
+
+    // Transition back buffer to render target.
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = g_gpu.rtv[fi].Get();
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    cmd->ResourceBarrier(1, &b);
+
+    // Fill frame constants.
+    FrameConstants* fc = g_gpu.FrameCb();
+    memset(fc, 0, sizeof(FrameConstants));
+    SetMatColMajor(fc->viewProj, sc.viewProj);
+    SetMatColMajor(fc->invViewProj, sc.invViewProj);
+    fc->cameraPos[0] = sc.camPos.x; fc->cameraPos[1] = sc.camPos.y; fc->cameraPos[2] = sc.camPos.z; fc->cameraPos[3] = 1.0f;
+    fc->sunDir[0] = sc.sunDir.x; fc->sunDir[1] = sc.sunDir.y; fc->sunDir[2] = sc.sunDir.z; fc->sunDir[3] = 1.0f;
+    fc->sunColor[0] = sc.sunColor.x; fc->sunColor[1] = sc.sunColor.y; fc->sunColor[2] = sc.sunColor.z; fc->sunColor[3] = 1.0f;
+    fc->skyZenith[0] = sc.skyZenith.x; fc->skyZenith[1] = sc.skyZenith.y; fc->skyZenith[2] = sc.skyZenith.z; fc->skyZenith[3] = 1.0f;
+    fc->skyHorizon[0] = sc.skyHorizon.x; fc->skyHorizon[1] = sc.skyHorizon.y; fc->skyHorizon[2] = sc.skyHorizon.z; fc->skyHorizon[3] = 1.0f;
+    fc->fogColor[0] = sc.fogColor.x; fc->fogColor[1] = sc.fogColor.y; fc->fogColor[2] = sc.fogColor.z; fc->fogColor[3] = 1.0f;
+    fc->misc[0] = sc.fogStart; fc->misc[1] = sc.fogEnd; fc->misc[2] = sc.time; fc->misc[3] = sc.sunIntensity;
+    fc->ambient[0] = sc.ambient.x; fc->ambient[1] = sc.ambient.y; fc->ambient[2] = sc.ambient.z; fc->ambient[3] = 1.0f;
+
+    cmd->SetGraphicsRootSignature(g_gpu.rootSignature.Get());
+    ID3D12DescriptorHeap* heaps[] = { g_gpu.srvHeap.Get() };
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetGraphicsRootConstantBufferView(0, g_gpu.FrameCbGpu());
+    cmd->SetGraphicsRootDescriptorTable(2, g_gpu.srvHeap->GetGPUDescriptorHandleForHeapStart());
+
+    D3D12_VIEWPORT vp = { 0, 0, (float)w, (float)h, 0.0f, 1.0f };
+    D3D12_RECT sr = { 0, 0, (LONG)w, (LONG)h };
+    cmd->RSSetViewports(1, &vp);
+    cmd->RSSetScissorRects(1, &sr);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = g_gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    rtvH.ptr += (SIZE_T)fi * g_gpu.rtvDescSize;
+    D3D12_CPU_DESCRIPTOR_HANDLE dsvH = g_gpu.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    cmd->OMSetRenderTargets(1, &rtvH, FALSE, &dsvH);
+
+    float clear[4] = { sc.fogColor.x, sc.fogColor.y, sc.fogColor.z, 1.0f };
+    cmd->ClearRenderTargetView(rtvH, clear, 0, nullptr);
+    cmd->ClearDepthStencilView(dsvH, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+
+    // Sky.
+    cmd->SetPipelineState(psoSky.Get());
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd->DrawInstanced(3, 1, 0, 0);
+
+    // World.
+    int R = world.renderDistance;
+    int pcx = (int)floorf(sc.camPos.x / CHUNK_X);
+    int pcz = (int)floorf(sc.camPos.z / CHUNK_Z);
+
+    auto drawPass = [&](int pass, ID3D12PipelineState* pso, bool sortFarFirst) {
+        cmd->SetPipelineState(pso);
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        std::vector<std::pair<float, Chunk*>> list;
+        for (auto& kv : world.chunks) {
+            Chunk& c = *kv.second;
+            if (!c.hasMesh || c.indexCount[pass] == 0) continue;
+            if (abs(c.cx - pcx) > R || abs(c.cz - pcz) > R) continue;
+            float dx = (c.cx * CHUNK_X + 8) - sc.camPos.x;
+            float dz = (c.cz * CHUNK_Z + 8) - sc.camPos.z;
+            list.push_back({ dx * dx + dz * dz, &c });
+        }
+        if (sortFarFirst) std::sort(list.begin(), list.end(), [](auto& a, auto& b) { return a.first > b.first; });
+        for (auto& item : list) {
+            Chunk& c = *item.second;
+            cmd->IASetVertexBuffers(0, 1, &c.mesh.vbv);
+            cmd->IASetIndexBuffer(&c.mesh.ibv);
+            cmd->DrawIndexedInstanced(c.indexCount[pass], 1, c.indexOffset[pass], 0, 0);
+        }
+    };
+
+    drawPass(PASS_OPAQUE, psoOpaque.Get(), false);
+    drawPass(PASS_CUTOUT, psoCutout.Get(), false);
+    drawPass(PASS_TRANSLUCENT, psoTranslucent.Get(), true);
+
+    // Block highlight.
+    if (hit.hit) {
+        cmd->SetPipelineState(psoHighlight.Get());
+        DrawConstants dc = {};
+        dc.tint[0] = 0.0f; dc.tint[1] = 0.0f; dc.tint[2] = 0.0f; dc.tint[3] = 1.0f;
+        dc.flags[0] = (float)hit.x; dc.flags[1] = (float)hit.y; dc.flags[2] = (float)hit.z; dc.flags[3] = 0.0f;
+        cmd->SetGraphicsRoot32BitConstants(1, 8, &dc, 0);
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+        cmd->IASetVertexBuffers(0, 1, &highlightVBV);
+        cmd->DrawInstanced(24, 1, 0, 0);
+    }
+
+    DrawUI(hotbarSlot, hotbar, hotbarCount);
+}
+
+void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
+    auto* cmd = g_gpu.cmdList.Get();
+    int fi = g_gpu.frameIndex;
+    float W = (float)g_gpu.width, H = (float)g_gpu.height;
+
+    // UI orthographic projection in its own CB region.
+    mat4 ortho = OrthoLH(0.0f, W, H, 0.0f, 0.0f, 1.0f);
+    FrameConstants* uicb = g_gpu.UiProjCb();
+    memset(uicb, 0, sizeof(FrameConstants));
+    SetMatColMajor(uicb->viewProj, ortho);
+
+    cmd->SetPipelineState(psoUI.Get());
+    cmd->SetGraphicsRootConstantBufferView(0, g_gpu.UiProjGpu());
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    D3D12_VERTEX_BUFFER_VIEW uiVBV = { uiVB[fi]->GetGPUVirtualAddress(), uiCapacity * sizeof(UIVertex), sizeof(UIVertex) };
+    cmd->IASetVertexBuffers(0, 1, &uiVBV);
+
+    UIVertex* v = uiData[fi];
+    UINT used = 0;
+    auto pushQuad = [&](float x, float y, float w, float h, float u0, float v0, float u1, float v1) {
+        UIVertex q[6] = {
+            { x, y, u0, v0 }, { x + w, y, u1, v0 }, { x + w, y + h, u1, v1 },
+            { x, y, u0, v0 }, { x + w, y + h, u1, v1 }, { x, y + h, u0, v1 },
+        };
+        memcpy(v + used, q, sizeof(q));
+        used += 6;
+    };
+    auto drawQuad = [&](UINT start, float r, float g, float b, float a, bool useTex) {
+        DrawConstants dc = {};
+        dc.tint[0] = r; dc.tint[1] = g; dc.tint[2] = b; dc.tint[3] = a;
+        dc.flags[0] = useTex ? 1.0f : 0.0f;
+        cmd->SetGraphicsRoot32BitConstants(1, 8, &dc, 0);
+        cmd->DrawInstanced(6, 1, start, 0);
+    };
+
+    // Crosshair.
+    {
+        UINT h0 = used; pushQuad(W * 0.5f - 9.0f, H * 0.5f - 1.0f, 18.0f, 2.0f, 0, 0, 1, 1);
+        UINT h1 = used; pushQuad(W * 0.5f - 1.0f, H * 0.5f - 9.0f, 2.0f, 18.0f, 0, 0, 1, 1);
+        drawQuad(h0, 1, 1, 1, 0.9f, false);
+        drawQuad(h1, 1, 1, 1, 0.9f, false);
+    }
+
+    // Hotbar.
+    if (hotbarCount > 0) {
+        const float S = 20.0f, G = 2.0f, P = 2.0f;
+        float totalW = hotbarCount * S + (hotbarCount - 1) * G + 2.0f * P;
+        float x0 = (W - totalW) * 0.5f;
+        float y0 = H - S - 2.0f * P - 4.0f;
+
+        for (int i = 0; i < hotbarCount; i++) {
+            float sx = x0 + P + i * (S + G);
+            float sy = y0 + P;
+
+            // Border (selected = white, else gray).
+            UINT border = used; pushQuad(sx - 1, sy - 1, S + 2, S + 2, 0, 0, 1, 1);
+            drawQuad(border, i == hotbarSlot ? 1.0f : 0.45f, i == hotbarSlot ? 1.0f : 0.45f,
+                     i == hotbarSlot ? 1.0f : 0.45f, i == hotbarSlot ? 1.0f : 0.7f, false);
+
+            // Slot background (translucent dark).
+            UINT bg = used; pushQuad(sx, sy, S, S, 0, 0, 1, 1);
+            drawQuad(bg, 0.05f, 0.05f, 0.05f, 0.55f, false);
+
+            // Item icon.
+            uint8_t blk = hotbar[i];
+            const BlockDef& def = BlockDefOf(blk);
+            int tile = def.texTop;
+            if (blk == B_Grass) tile = T_GrassSide;
+            if (blk == B_LogOak) tile = T_LogSide;
+            float u0, v0, u1, v1;
+            g_atlas.TileUV(tile, u0, v0, u1, v1);
+            UINT icon = used; pushQuad(sx + 2, sy + 2, S - 4, S - 4, u0, v0, u1, v1);
+            drawQuad(icon, 1, 1, 1, 1, true);
+        }
+    }
+}

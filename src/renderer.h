@@ -1,0 +1,41 @@
+#pragma once
+#include "common.h"
+#include "d3d12_core.h"
+#include "world.h"
+#include "player.h"
+
+struct SceneState {
+    float3 camPos;
+    mat4 viewProj;
+    mat4 invViewProj;
+    float3 sunDir;
+    float3 sunColor;
+    float sunIntensity;
+    float3 skyZenith, skyHorizon, fogColor, ambient;
+    float fogStart, fogEnd;
+    float time;
+};
+
+// Compute sky/sun/fog colors from the time of day (0..1).
+void ComputeSky(float time, SceneState& s);
+
+class Renderer {
+public:
+    struct UIVertex { float x, y, u, v; };
+
+    ComPtr<ID3D12PipelineState> psoOpaque, psoCutout, psoTranslucent, psoSky, psoHighlight, psoUI;
+    ComPtr<ID3D12Resource> highlightVB;
+    D3D12_VERTEX_BUFFER_VIEW highlightVBV{};
+
+    ComPtr<ID3D12Resource> uiVB[GpuContext::kFrameCount];
+    UIVertex* uiData[GpuContext::kFrameCount] = {};
+    UINT uiCapacity = 0;
+
+    void Init();
+    void Render(World& world, const SceneState& sc, const HitResult& hit, int hotbarSlot, const uint8_t* hotbar, int hotbarCount);
+
+private:
+    ComPtr<ID3DBlob> Compile(const char* entry, const char* target);
+    void CreateUiBuffers();
+    void DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount);
+};

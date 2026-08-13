@@ -1,0 +1,106 @@
+#pragma once
+#include "common.h"
+#include "math3d.h"
+
+// Matches the HLSL cbuffer Frame (register b0). 256 bytes.
+struct alignas(256) FrameConstants {
+    float viewProj[16];     // column-major
+    float invViewProj[16];
+    float cameraPos[4];
+    float sunDir[4];
+    float sunColor[4];
+    float skyZenith[4];
+    float skyHorizon[4];
+    float fogColor[4];
+    float misc[4];          // x=fogStart y=fogEnd z=time w=sunIntensity
+    float ambient[4];
+};
+
+// Matches the HLSL cbuffer Draw (register b1). 32 bytes.
+struct DrawConstants {
+    float tint[4];   // rgb color, a alpha
+    float flags[4];  // x = useTexture
+};
+
+inline void SetMatColMajor(float* dst, const mat4& m) {
+    for (int c = 0; c < 4; c++)
+        for (int r = 0; r < 4; r++)
+            dst[c * 4 + r] = m.m[c][r];
+}
+
+struct GpuMesh {
+    ComPtr<ID3D12Resource> vb;
+    ComPtr<ID3D12Resource> ib;
+    D3D12_VERTEX_BUFFER_VIEW vbv{};
+    D3D12_INDEX_BUFFER_VIEW ibv{};
+    uint32_t vertexCount = 0;
+    uint32_t indexCount = 0;
+};
+
+class GpuContext {
+public:
+    static const int kFrameCount = 3;
+
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<IDXGISwapChain3> swapChain;
+    ComPtr<ID3D12GraphicsCommandList> cmdList;
+    ComPtr<ID3D12CommandAllocator> allocators[kFrameCount];
+    ComPtr<ID3D12Resource> rtv[kFrameCount];
+    ComPtr<ID3D12Resource> depthBuffer;
+    ComPtr<ID3D12DescriptorHeap> rtvHeap;
+    ComPtr<ID3D12DescriptorHeap> dsvHeap;
+    ComPtr<ID3D12DescriptorHeap> srvHeap;   // texture atlas
+    ComPtr<ID3D12Resource> atlasTex;
+    ComPtr<ID3D12RootSignature> rootSignature;
+
+    ComPtr<ID3D12Fence> fence;
+    uint64_t fenceValues[kFrameCount] = { 0, 0, 0 };
+    uint64_t fenceValue = 0;
+    HANDLE fenceEvent = nullptr;
+
+    HWND hwnd = nullptr;
+    UINT width = 0, height = 0;
+    UINT rtvDescSize = 0;
+    int frameIndex = 0;
+
+    // Constant buffer (upload) persistent mapping.
+    // Per frame slot: [0..256) frame CB (perspective), [256..512) UI projection CB.
+    // Per-draw tint/flags are bound as root 32-bit constants (no aliasing).
+    ComPtr<ID3D12Resource> cbUpload;
+    uint8_t* cbData = nullptr;
+    static const size_t kCbSlot = 512;
+    D3D12_GPU_VIRTUAL_ADDRESS cbGpuBase = 0;
+
+    // Pending upload resources kept alive until their frame fence completes.
+    std::vector<ComPtr<ID3D12Resource>> pendingUploads[kFrameCount];
+
+    bool Init(HWND hwnd, UINT w, UINT h);
+    void Resize(UINT w, UINT h);
+    void BeginFrame();
+    void EndFrame();
+    void WaitForFrameFence();
+    void WaitForGpuIdle();
+
+    // Upload atlas texture (all mips) with an immediate command list.
+    void UploadTexture(ComPtr<ID3D12Resource>& tex, const std::vector<std::vector<uint8_t>>& mips, UINT w, UINT h, DXGI_FORMAT fmt);
+    void CreateAtlasSrv();
+
+    // Record a mesh upload into the current command list (deferred to this frame).
+    void UploadMesh(const void* vdata, UINT vstride, UINT vcount,
+                    const void* idata, UINT icount, GpuMesh& out);
+
+    D3D12_GPU_VIRTUAL_ADDRESS FrameCbGpu() const { return cbGpuBase + (size_t)frameIndex * kCbSlot; }
+    D3D12_GPU_VIRTUAL_ADDRESS UiProjGpu() const { return cbGpuBase + (size_t)frameIndex * kCbSlot + 256; }
+    FrameConstants* FrameCb() { return (FrameConstants*)(cbData + (size_t)frameIndex * kCbSlot); }
+    FrameConstants* UiProjCb() { return (FrameConstants*)(cbData + (size_t)frameIndex * kCbSlot + 256); }
+
+    // Read back the current back buffer into CPU memory (RGBA8).
+    bool ReadBackBuffer(std::vector<uint8_t>& rgbaOut);
+
+private:
+    void CreateDepthBuffer();
+    void WaitFence(uint64_t value);
+};
+
+extern GpuContext g_gpu;

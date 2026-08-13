@@ -1,0 +1,17 @@
+# Build artifacts
+/build/
+*.obj
+*.pdb
+*.exe
+*.dll
+*.lib
+*.exp
+*.ilk
+
+# Generated screenshots (output of --screenshot mode)
+*.png
+
+# IDE
+.vs/
+.vscode/
+CMakeUserPresets.json

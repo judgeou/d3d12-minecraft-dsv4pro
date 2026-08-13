@@ -1,0 +1,153 @@
+#pragma once
+
+// Embedded HLSL source (compiled at runtime with D3DCompile to DXBC/SM5.0).
+static const char* kShaderSource = R"(
+cbuffer Frame : register(b0) {
+    float4x4 viewProj;
+    float4x4 invViewProj;
+    float4 cameraPos;   // xyz
+    float4 sunDir;      // xyz direction to sun
+    float4 sunColor;    // rgb daylight tint
+    float4 skyZenith;   // rgb
+    float4 skyHorizon;  // rgb
+    float4 fogColor;    // rgb
+    float4 misc;        // x=fogStart, y=fogEnd, z=time, w=sunIntensity
+    float4 ambient;     // rgb ambient floor
+};
+
+cbuffer Draw : register(b1) {
+    float4 tint;   // rgb color, a = alpha (for solid-color draws)
+    float4 flags;  // x = useTexture
+};
+
+Texture2D tex : register(t0);
+SamplerState samp : register(s0);
+
+// ---------------- World (opaque / cutout) ----------------
+struct VSIn {
+    float3 pos : POSITION;
+    float2 uv  : TEXCOORD;
+    float  bright : COLOR;
+};
+struct PSIn {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD;
+    float  bright : COLOR;
+    float3 worldPos : TEXCOORD1;
+};
+
+PSIn VSMain_World(VSIn i) {
+    PSIn o;
+    o.pos = mul(viewProj, float4(i.pos, 1.0));
+    o.uv = i.uv;
+    o.bright = i.bright;
+    o.worldPos = i.pos;
+    return o;
+}
+
+float4 PSMain_World(PSIn i) : SV_TARGET {
+    float4 c = tex.Sample(samp, i.uv);
+    float dist = distance(i.worldPos, cameraPos.xyz);
+    float fog = saturate((dist - misc.x) / max(1e-4, (misc.y - misc.x)));
+    float3 light = ambient.rgb + sunColor.rgb * misc.w;
+    float3 lit = c.rgb * i.bright * light;
+    float3 col = lerp(lit, fogColor.rgb, fog);
+    return float4(col, 1.0);
+}
+
+// Cutout version: discards fully transparent pixels (plants).
+float4 PSMain_Cutout(PSIn i) : SV_TARGET {
+    float4 c = tex.Sample(samp, i.uv);
+    if (c.a < 0.5) discard;
+    float dist = distance(i.worldPos, cameraPos.xyz);
+    float fog = saturate((dist - misc.x) / max(1e-4, (misc.y - misc.x)));
+    float3 light = ambient.rgb + sunColor.rgb * misc.w;
+    float3 lit = c.rgb * i.bright * light;
+    float3 col = lerp(lit, fogColor.rgb, fog);
+    return float4(col, 1.0);
+}
+
+// ---------------- Water (translucent) ----------------
+float4 PSMain_Water(PSIn i) : SV_TARGET {
+    float4 c = tex.Sample(samp, i.uv);
+    float dist = distance(i.worldPos, cameraPos.xyz);
+    float fog = saturate((dist - misc.x) / max(1e-4, (misc.y - misc.x)));
+    float3 light = ambient.rgb + sunColor.rgb * misc.w;
+    float3 lit = c.rgb * i.bright * light;
+    float3 col = lerp(lit, fogColor.rgb, fog);
+    return float4(col, c.a / 255.0);
+}
+
+// ---------------- Sky ----------------
+struct SkyOut {
+    float4 pos : SV_POSITION;
+    float3 dir : TEXCOORD0;
+};
+
+SkyOut VSMain_Sky(uint vid : SV_VERTEXID) {
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    SkyOut o;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
+    float4 world = mul(invViewProj, o.pos);
+    o.dir = world.xyz / max(1e-4, world.w) - cameraPos.xyz;
+    return o;
+}
+
+float4 PSMain_Sky(SkyOut i) : SV_TARGET {
+    float3 d = normalize(i.dir);
+    float t = saturate(d.y);
+    float3 sky = lerp(skyHorizon.rgb, skyZenith.rgb, pow(t, 0.55));
+    // Sun disc.
+    float s = dot(d, normalize(sunDir.xyz));
+    sky += sunColor.rgb * smoothstep(0.9995, 0.9998, s) * 2.5 * (0.2 + misc.w);
+    // Simple moon at night (opposite the sun).
+    float m = dot(d, normalize(-sunDir.xyz));
+    float moon = smoothstep(0.9992, 0.9997, m);
+    sky += float3(0.8, 0.8, 0.9) * moon * (1.0 - misc.w) * 0.7;
+    return float4(sky, 1.0);
+}
+
+// ---------------- Highlight (block outline) ----------------
+struct HLIn {
+    float3 pos : POSITION;
+};
+struct HLOut {
+    float4 pos : SV_POSITION;
+};
+
+HLOut VSMain_Highlight(HLIn i) {
+    HLOut o;
+    float3 p = i.pos + flags.xyz;
+    o.pos = mul(viewProj, float4(p, 1.0));
+    return o;
+}
+
+float4 PSMain_Highlight(HLOut i) : SV_TARGET {
+    return float4(tint.rgb, 1.0);
+}
+
+// ---------------- UI ----------------
+struct UIIn {
+    float2 pos : POSITION;
+    float2 uv  : TEXCOORD;
+};
+struct UIOut {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD;
+};
+
+UIOut VSMain_UI(UIIn i) {
+    UIOut o;
+    o.pos = mul(viewProj, float4(i.pos, 0.0, 1.0));
+    o.uv = i.uv;
+    return o;
+}
+
+float4 PSMain_UI(UIOut i) : SV_TARGET {
+    if (flags.x > 0.5) {
+        float4 c = tex.Sample(samp, i.uv);
+        return float4(c.rgb * tint.rgb, c.a * tint.a);
+    }
+    return tint;
+}
+)";

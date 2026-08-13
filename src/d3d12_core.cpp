@@ -1,0 +1,483 @@
+#include "d3d12_core.h"
+
+GpuContext g_gpu;
+
+namespace {
+
+D3D12_HEAP_PROPERTIES DefaultHeap() {
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+    hp.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    hp.CreationNodeMask = 1;
+    hp.VisibleNodeMask = 1;
+    return hp;
+}
+
+D3D12_HEAP_PROPERTIES UploadHeap() {
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+    hp.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    hp.CreationNodeMask = 1;
+    hp.VisibleNodeMask = 1;
+    return hp;
+}
+
+D3D12_HEAP_PROPERTIES ReadbackHeap() {
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+    hp.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    hp.CreationNodeMask = 1;
+    hp.VisibleNodeMask = 1;
+    return hp;
+}
+
+D3D12_RESOURCE_DESC BufferDesc(UINT64 size) {
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Alignment = 0;
+    d.Width = size;
+    d.Height = 1;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.Format = DXGI_FORMAT_UNKNOWN;
+    d.SampleDesc.Count = 1;
+    d.SampleDesc.Quality = 0;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    d.Flags = D3D12_RESOURCE_FLAG_NONE;
+    return d;
+}
+
+} // namespace
+
+bool GpuContext::Init(HWND hwnd_, UINT w, UINT h) {
+    hwnd = hwnd_;
+    width = w;
+    height = h;
+
+    ComPtr<IDXGIFactory4> factory;
+    CHECK_HR(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)));
+
+    // Prefer a hardware adapter; fall back to WARP.
+    ComPtr<IDXGIAdapter1> adapter;
+    for (UINT i = 0; ; i++) {
+        ComPtr<IDXGIAdapter1> a;
+        if (factory->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND) break;
+        DXGI_ADAPTER_DESC1 desc;
+        a->GetDesc1(&desc);
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+        adapter = a;
+        break;
+    }
+    if (!adapter) {
+        CHECK_HR(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
+    }
+
+    CHECK_HR(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+
+    D3D12_COMMAND_QUEUE_DESC qd = {};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+    CHECK_HR(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)));
+
+    DXGI_SWAP_CHAIN_DESC1 sc = {};
+    sc.Width = w;
+    sc.Height = h;
+    sc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sc.Stereo = FALSE;
+    sc.SampleDesc.Count = 1;
+    sc.SampleDesc.Quality = 0;
+    sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sc.BufferCount = kFrameCount;
+    sc.Scaling = DXGI_SCALING_STRETCH;
+    sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+    sc.Flags = 0;
+
+    ComPtr<IDXGISwapChain1> sc1;
+    CHECK_HR(factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &sc, nullptr, nullptr, &sc1));
+    CHECK_HR(sc1.As(&swapChain));
+
+    D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
+    rtvHeapDesc.NumDescriptors = kFrameCount;
+    rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    CHECK_HR(device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)));
+    rtvDescSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+
+    D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc = {};
+    dsvHeapDesc.NumDescriptors = 1;
+    dsvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+    dsvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    CHECK_HR(device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)));
+
+    D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
+    srvHeapDesc.NumDescriptors = 1;
+    srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    CHECK_HR(device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)));
+
+    // Create render target views.
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    for (UINT i = 0; i < kFrameCount; i++) {
+        CHECK_HR(swapChain->GetBuffer(i, IID_PPV_ARGS(&rtv[i])));
+        device->CreateRenderTargetView(rtv[i].Get(), nullptr, rtvHandle);
+        rtvHandle.ptr += rtvDescSize;
+    }
+
+    CreateDepthBuffer();
+
+    CHECK_HR(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+
+    for (int i = 0; i < kFrameCount; i++)
+        CHECK_HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocators[i])));
+    CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0].Get(), nullptr, IID_PPV_ARGS(&cmdList)));
+    cmdList->Close();
+
+    // Root signature: frame CBV (b0), draw CBV (b1), atlas SRV (t0), static sampler (s0).
+    {
+        D3D12_DESCRIPTOR_RANGE range = {};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        range.NumDescriptors = 1;
+        range.BaseShaderRegister = 0;
+        range.RegisterSpace = 0;
+        range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER params[3] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[0].Descriptor.ShaderRegister = 0;
+        params[0].Descriptor.RegisterSpace = 0;
+
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[1].Constants.Num32BitValues = 8;      // tint (float4) + flags (float4)
+        params[1].Constants.ShaderRegister = 1;      // register(b1)
+        params[1].Constants.RegisterSpace = 0;
+
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[2].DescriptorTable.NumDescriptorRanges = 1;
+        params[2].DescriptorTable.pDescriptorRanges = &range;
+
+        D3D12_STATIC_SAMPLER_DESC sampler = {};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR;
+        sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        sampler.MipLODBias = 0;
+        sampler.MaxAnisotropy = 1;
+        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+        sampler.MinLOD = 0;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        sampler.ShaderRegister = 0;
+        sampler.RegisterSpace = 0;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsd = {};
+        rsd.NumParameters = 3;
+        rsd.pParameters = params;
+        rsd.NumStaticSamplers = 1;
+        rsd.pStaticSamplers = &sampler;
+        rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+        ComPtr<ID3DBlob> sig, err;
+        HRESULT hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
+        if (FAILED(hr)) {
+            if (err) OutputDebugStringA((const char*)err->GetBufferPointer());
+            ThrowIfFailed(hr, "SerializeRootSignature");
+        }
+        CHECK_HR(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rootSignature)));
+    }
+
+    // Constant buffer upload heap (3 frame slots of 512 bytes).
+    {
+        D3D12_RESOURCE_DESC rd = BufferDesc((UINT64)kFrameCount * kCbSlot);
+        CHECK_HR(device->CreateCommittedResource(&UploadHeap(), D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cbUpload)));
+        CHECK_HR(cbUpload->Map(0, nullptr, (void**)&cbData));
+        cbGpuBase = cbUpload->GetGPUVirtualAddress();
+    }
+
+    return true;
+}
+
+void GpuContext::CreateDepthBuffer() {
+    depthBuffer.Reset();
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Alignment = 0;
+    d.Width = width;
+    d.Height = height;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.Format = DXGI_FORMAT_D32_FLOAT;
+    d.SampleDesc.Count = 1;
+    d.SampleDesc.Quality = 0;
+    d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+
+    D3D12_CLEAR_VALUE cv = {};
+    cv.Format = DXGI_FORMAT_D32_FLOAT;
+    cv.DepthStencil.Depth = 1.0f;
+    cv.DepthStencil.Stencil = 0;
+    CHECK_HR(device->CreateCommittedResource(&DefaultHeap(), D3D12_HEAP_FLAG_NONE, &d,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&depthBuffer)));
+    device->CreateDepthStencilView(depthBuffer.Get(), nullptr, dsvHeap->GetCPUDescriptorHandleForHeapStart());
+}
+
+void GpuContext::Resize(UINT w, UINT h) {
+    if (w == 0 || h == 0) return;
+    WaitForGpuIdle();
+    for (int i = 0; i < kFrameCount; i++) rtv[i].Reset();
+    width = w;
+    height = h;
+    CHECK_HR(swapChain->ResizeBuffers(kFrameCount, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0));
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    for (UINT i = 0; i < kFrameCount; i++) {
+        CHECK_HR(swapChain->GetBuffer(i, IID_PPV_ARGS(&rtv[i])));
+        device->CreateRenderTargetView(rtv[i].Get(), nullptr, rtvHandle);
+        rtvHandle.ptr += rtvDescSize;
+    }
+    CreateDepthBuffer();
+}
+
+void GpuContext::WaitFence(uint64_t value) {
+    if (fence->GetCompletedValue() < value) {
+        CHECK_HR(fence->SetEventOnCompletion(value, fenceEvent));
+        WaitForSingleObject(fenceEvent, INFINITE);
+    }
+}
+
+void GpuContext::WaitForGpuIdle() {
+    fenceValue++;
+    CHECK_HR(queue->Signal(fence.Get(), fenceValue));
+    WaitFence(fenceValue);
+}
+
+void GpuContext::WaitForFrameFence() {
+    WaitFence(fenceValues[frameIndex]);
+}
+
+void GpuContext::BeginFrame() {
+    frameIndex = swapChain->GetCurrentBackBufferIndex();
+    WaitForFrameFence();
+    CHECK_HR(allocators[frameIndex]->Reset());
+    CHECK_HR(cmdList->Reset(allocators[frameIndex].Get(), nullptr));
+    pendingUploads[frameIndex].clear();
+}
+
+void GpuContext::EndFrame() {
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = rtv[frameIndex].Get();
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+    cmdList->ResourceBarrier(1, &b);
+
+    CHECK_HR(cmdList->Close());
+    ID3D12CommandList* lists[] = { cmdList.Get() };
+    queue->ExecuteCommandLists(1, lists);
+
+    swapChain->Present(1, 0);
+
+    fenceValue++;
+    fenceValues[frameIndex] = fenceValue;
+    CHECK_HR(queue->Signal(fence.Get(), fenceValue));
+}
+
+void GpuContext::UploadTexture(ComPtr<ID3D12Resource>& tex,
+                               const std::vector<std::vector<uint8_t>>& mips,
+                               UINT w, UINT h, DXGI_FORMAT fmt) {
+    UINT mipCount = (UINT)mips.size();
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = w;
+    desc.Height = h;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = (UINT16)mipCount;
+    desc.Format = fmt;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    CHECK_HR(device->CreateCommittedResource(&DefaultHeap(), D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex)));
+
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts(mipCount);
+    std::vector<UINT> numRows(mipCount);
+    std::vector<UINT64> rowSizes(mipCount);
+    UINT64 totalBytes = 0;
+    device->GetCopyableFootprints(&desc, 0, mipCount, 0, layouts.data(), numRows.data(), rowSizes.data(), &totalBytes);
+
+    D3D12_RESOURCE_DESC upDesc = BufferDesc(totalBytes);
+    ComPtr<ID3D12Resource> upload;
+    CHECK_HR(device->CreateCommittedResource(&UploadHeap(), D3D12_HEAP_FLAG_NONE, &upDesc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload)));
+
+    uint8_t* mapped = nullptr;
+    CHECK_HR(upload->Map(0, nullptr, (void**)&mapped));
+    for (UINT m = 0; m < mipCount; m++) {
+        UINT mw = std::max(1u, w >> m);
+        UINT mh = std::max(1u, h >> m);
+        const uint8_t* src = mips[m].data();
+        for (UINT row = 0; row < mh; row++) {
+            memcpy(mapped + layouts[m].Offset + row * layouts[m].Footprint.RowPitch,
+                   src + row * (size_t)mw * 4, (size_t)mw * 4);
+        }
+    }
+    upload->Unmap(0, nullptr);
+
+    ComPtr<ID3D12CommandAllocator> tmpAlloc;
+    CHECK_HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&tmpAlloc)));
+    ComPtr<ID3D12GraphicsCommandList> tmpList;
+    CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, tmpAlloc.Get(), nullptr, IID_PPV_ARGS(&tmpList)));
+
+    for (UINT m = 0; m < mipCount; m++) {
+        D3D12_TEXTURE_COPY_LOCATION dst = {};
+        dst.pResource = tex.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.SubresourceIndex = m;
+        D3D12_TEXTURE_COPY_LOCATION src = {};
+        src.pResource = upload.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint = layouts[m];
+        tmpList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = tex.Get();
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    tmpList->ResourceBarrier(1, &b);
+
+    tmpList->Close();
+    ID3D12CommandList* lists[] = { tmpList.Get() };
+    queue->ExecuteCommandLists(1, lists);
+    WaitForGpuIdle();
+}
+
+void GpuContext::CreateAtlasSrv() {
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+    srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MostDetailedMip = 0;
+    srv.Texture2D.MipLevels = (UINT)-1;
+    srv.Texture2D.PlaneSlice = 0;
+    srv.Texture2D.ResourceMinLODClamp = 0;
+    device->CreateShaderResourceView(atlasTex.Get(), &srv, srvHeap->GetCPUDescriptorHandleForHeapStart());
+}
+
+void GpuContext::UploadMesh(const void* vdata, UINT vstride, UINT vcount,
+                            const void* idata, UINT icount, GpuMesh& out) {
+    UINT64 vbSize = (UINT64)vstride * vcount;
+    UINT64 ibSize = (UINT64)sizeof(uint32_t) * icount;
+
+    D3D12_RESOURCE_DESC vbDesc = BufferDesc(vbSize);
+    D3D12_RESOURCE_DESC ibDesc = BufferDesc(ibSize);
+    CHECK_HR(device->CreateCommittedResource(&DefaultHeap(), D3D12_HEAP_FLAG_NONE, &vbDesc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out.vb)));
+    CHECK_HR(device->CreateCommittedResource(&DefaultHeap(), D3D12_HEAP_FLAG_NONE, &ibDesc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&out.ib)));
+
+    ComPtr<ID3D12Resource> vup, iup;
+    {
+        CHECK_HR(device->CreateCommittedResource(&UploadHeap(), D3D12_HEAP_FLAG_NONE, &vbDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&vup)));
+        uint8_t* m = nullptr;
+        CHECK_HR(vup->Map(0, nullptr, (void**)&m));
+        memcpy(m, vdata, (size_t)vbSize);
+        vup->Unmap(0, nullptr);
+    }
+    {
+        CHECK_HR(device->CreateCommittedResource(&UploadHeap(), D3D12_HEAP_FLAG_NONE, &ibDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&iup)));
+        uint8_t* m = nullptr;
+        CHECK_HR(iup->Map(0, nullptr, (void**)&m));
+        memcpy(m, idata, (size_t)ibSize);
+        iup->Unmap(0, nullptr);
+    }
+
+    cmdList->CopyBufferRegion(out.vb.Get(), 0, vup.Get(), 0, vbSize);
+    cmdList->CopyBufferRegion(out.ib.Get(), 0, iup.Get(), 0, ibSize);
+
+    D3D12_RESOURCE_BARRIER barriers[2] = {};
+    barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barriers[0].Transition.pResource = out.vb.Get();
+    barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barriers[1].Transition.pResource = out.ib.Get();
+    barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_INDEX_BUFFER;
+    cmdList->ResourceBarrier(2, barriers);
+
+    pendingUploads[frameIndex].push_back(vup);
+    pendingUploads[frameIndex].push_back(iup);
+
+    out.vbv.BufferLocation = out.vb->GetGPUVirtualAddress();
+    out.vbv.StrideInBytes = vstride;
+    out.vbv.SizeInBytes = (UINT)vbSize;
+    out.ibv.BufferLocation = out.ib->GetGPUVirtualAddress();
+    out.ibv.SizeInBytes = (UINT)ibSize;
+    out.ibv.Format = DXGI_FORMAT_R32_UINT;
+    out.vertexCount = vcount;
+    out.indexCount = icount;
+}
+
+bool GpuContext::ReadBackBuffer(std::vector<uint8_t>& rgbaOut) {
+    ID3D12Resource* src = rtv[frameIndex].Get();
+
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = src;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    cmdList->ResourceBarrier(1, &b);
+
+    D3D12_RESOURCE_DESC desc = src->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout = {};
+    UINT numRows = 0;
+    UINT64 rowSize = 0, totalBytes = 0;
+    device->GetCopyableFootprints(&desc, 0, 1, 0, &layout, &numRows, &rowSize, &totalBytes);
+
+    D3D12_RESOURCE_DESC rd = BufferDesc(totalBytes);
+    ComPtr<ID3D12Resource> readback;
+    CHECK_HR(device->CreateCommittedResource(&ReadbackHeap(), D3D12_HEAP_FLAG_NONE, &rd,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
+
+    D3D12_TEXTURE_COPY_LOCATION dst = {};
+    dst.pResource = readback.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = layout;
+    D3D12_TEXTURE_COPY_LOCATION s = {};
+    s.pResource = src;
+    s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    s.SubresourceIndex = 0;
+    cmdList->CopyTextureRegion(&dst, 0, 0, 0, &s, nullptr);
+
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    cmdList->ResourceBarrier(1, &b);
+
+    CHECK_HR(cmdList->Close());
+    ID3D12CommandList* lists[] = { cmdList.Get() };
+    queue->ExecuteCommandLists(1, lists);
+    WaitForGpuIdle();
+
+    rgbaOut.resize((size_t)width * height * 4);
+    uint8_t* mapped = nullptr;
+    CHECK_HR(readback->Map(0, nullptr, (void**)&mapped));
+    for (UINT y = 0; y < height; y++) {
+        memcpy(&rgbaOut[(size_t)y * width * 4],
+               mapped + (size_t)y * layout.Footprint.RowPitch,
+               (size_t)width * 4);
+    }
+    readback->Unmap(0, nullptr);
+    return true;
+}

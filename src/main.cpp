@@ -1,12 +1,13 @@
 #include "app.h"
 
-// Command line: [--screenshot out.png] [--width N] [--height N] [--seed N] [--opacity F] [--render-scale F]
+// Command line: [--screenshot out.png] [--selftest] [--width N] [--height N] [--seed N] [--opacity F] [--render-scale F]
 int main() {
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     int nCmdShow = SW_SHOW;
     int width = 1280, height = 720;
     uint32_t seed = 1337;
     bool screenshot = false;
+    bool selftest = false;
     const char* shotPath = nullptr;
     float opacity = 1.0f;   // default opaque (same as before); --opacity 0.0=transparent .. 1.0=opaque
     float renderScale = 1.0f;   // 0.25 .. 2.0 of the window resolution
@@ -26,6 +27,8 @@ int main() {
         if (args[a] == "--screenshot" && a + 1 < args.size()) {
             screenshot = true;
             shotPath = args[++a].c_str();
+        } else if (args[a] == "--selftest") {
+            selftest = true;
         } else if (args[a] == "--width" && a + 1 < args.size()) {
             width = atoi(args[++a].c_str());
         } else if (args[a] == "--height" && a + 1 < args.size()) {
@@ -40,7 +43,7 @@ int main() {
     }
 
     App app;
-    if (!app.Init(hInst, nCmdShow, width, height, screenshot, shotPath, seed, opacity, renderScale)) {
+    if (!app.Init(hInst, nCmdShow, width, height, screenshot, shotPath, seed, opacity, renderScale, selftest)) {
         LogError("App::Init failed (see earlier entries for the specific cause)");
         MessageBoxA(nullptr, "Failed to initialize the application.", "Error", MB_ICONERROR);
         return 1;

@@ -1,6 +1,7 @@
 #include "renderer.h"
 #include "shaders.h"
 #include "texture_atlas.h"
+#include "physics.h"
 
 void ComputeSky(float time, SceneState& s) {
     s.time = time;
@@ -115,6 +116,7 @@ void Renderer::Init() {
     g_gpu.CreateAtlasSrv();
 
     ComPtr<ID3DBlob> vsWorld = CompileShader("VSMain_World", "vs_5_0");
+    ComPtr<ID3DBlob> vsBlock = CompileShader("VSMain_Block", "vs_5_0");
     ComPtr<ID3DBlob> psWorld = CompileShader("PSMain_World", "ps_5_0");
     ComPtr<ID3DBlob> psCutout = CompileShader("PSMain_Cutout", "ps_5_0");
     ComPtr<ID3DBlob> psWater = CompileShader("PSMain_Water", "ps_5_0");
@@ -145,6 +147,12 @@ void Renderer::Init() {
     psoCutout = MakePso(rs, vsWorld.Get(), psCutout.Get(), worldLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
     psoTranslucent = MakePso(rs, vsWorld.Get(), psWater.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
+    // Dynamic (falling) blocks: same pixel shaders, but the vertex shader
+    // translates a centered unit cube by flags.xyz (the body position).
+    psoBlockOpaque = MakePso(rs, vsBlock.Get(), psWorld.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
+    psoBlockTranslucent = MakePso(rs, vsBlock.Get(), psWater.Get(), worldLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     psoSky = MakePso(rs, vsSky.Get(), psSky.Get(), nullptr, 0,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS);
@@ -269,6 +277,66 @@ void Renderer::CreateUiBuffers() {
     }
 }
 
+GpuMesh& Renderer::GetBlockMesh(uint8_t blockId) {
+    auto it = blockMeshes.find(blockId);
+    if (it != blockMeshes.end()) return it->second;
+
+    const BlockDef& def = BlockDefOf(blockId);
+    int tiles[6] = { def.texTop, def.texBottom, def.texSide, def.texSide, def.texSide, def.texSide };
+
+    // Six faces of a unit cube centered on the origin. Each face's four corners
+    // are ordered (bottom-left, bottom-right, top-right, top-left) in the face's
+    // local view. Culling is disabled, so winding order is not important.
+    float3 corners[6][4] = {
+        // +Y top
+        { {-0.5f, 0.5f,-0.5f}, { 0.5f, 0.5f,-0.5f}, { 0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f} },
+        // -Y bottom
+        { {-0.5f,-0.5f, 0.5f}, { 0.5f,-0.5f, 0.5f}, { 0.5f,-0.5f,-0.5f}, {-0.5f,-0.5f,-0.5f} },
+        // +X
+        { { 0.5f,-0.5f, 0.5f}, { 0.5f, 0.5f, 0.5f}, { 0.5f, 0.5f,-0.5f}, { 0.5f,-0.5f,-0.5f} },
+        // -X
+        { {-0.5f,-0.5f,-0.5f}, {-0.5f, 0.5f,-0.5f}, {-0.5f, 0.5f, 0.5f}, {-0.5f,-0.5f, 0.5f} },
+        // +Z
+        { { 0.5f,-0.5f, 0.5f}, { 0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f}, {-0.5f,-0.5f, 0.5f} },
+        // -Z
+        { {-0.5f,-0.5f,-0.5f}, {-0.5f, 0.5f,-0.5f}, { 0.5f, 0.5f,-0.5f}, { 0.5f,-0.5f,-0.5f} },
+    };
+
+    std::vector<WorldVertex> verts;
+    std::vector<uint32_t> idx;
+    verts.reserve(24);
+    idx.reserve(36);
+
+    for (int f = 0; f < 6; f++) {
+        float u0, v0, u1, v1;
+        g_atlas.TileUV(tiles[f], u0, v0, u1, v1);
+        float uv[4][2] = { { u0, v0 }, { u1, v0 }, { u1, v1 }, { u0, v1 } };
+        uint32_t base = (uint32_t)verts.size();
+        for (int k = 0; k < 4; k++) {
+            WorldVertex wv;
+            wv.x = corners[f][k].x;
+            wv.y = corners[f][k].y;
+            wv.z = corners[f][k].z;
+            wv.u = uv[k][0];
+            wv.v = uv[k][1];
+            wv.bright = 1.0f;
+            verts.push_back(wv);
+        }
+        idx.push_back(base + 0);
+        idx.push_back(base + 1);
+        idx.push_back(base + 2);
+        idx.push_back(base + 0);
+        idx.push_back(base + 2);
+        idx.push_back(base + 3);
+    }
+
+    GpuMesh m;
+    g_gpu.UploadMesh(verts.data(), (UINT)sizeof(WorldVertex), (UINT)verts.size(),
+                     idx.data(), (UINT)idx.size(), m);
+    blockMeshes[blockId] = m;
+    return blockMeshes[blockId];
+}
+
 void Renderer::Render(World& world, const SceneState& sc, const HitResult& hit,
                       int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
     stats = RenderStats{};
@@ -362,6 +430,33 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const HitResult& 
     drawPass(PASS_OPAQUE, psoOpaque.Get(), false);
     drawPass(PASS_CUTOUT, psoCutout.Get(), false);
     drawPass(PASS_TRANSLUCENT, psoTranslucent.Get(), true);
+
+    // Dynamic (falling) blocks: draw opaque ones first, then translucent ones.
+    if (world.physics) {
+        std::vector<DynamicBlockRender> dyn;
+        world.physics->GatherDynamicBlocks(dyn);
+        if (!dyn.empty()) {
+            cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            for (int pass = 0; pass < 2; pass++) {
+                bool wantTranslucent = (pass == 1);
+                for (const auto& d : dyn) {
+                    const BlockDef& def = BlockDefOf(d.blockId);
+                    if (def.transparent != wantTranslucent) continue;
+                    ID3D12PipelineState* pso = wantTranslucent ? psoBlockTranslucent.Get() : psoBlockOpaque.Get();
+                    DrawConstants dc = {};
+                    dc.flags[0] = d.x; dc.flags[1] = d.y; dc.flags[2] = d.z; dc.flags[3] = 0.0f;
+                    cmd->SetGraphicsRoot32BitConstants(1, 8, &dc, 0);
+                    cmd->SetPipelineState(pso);
+                    GpuMesh& m = GetBlockMesh(d.blockId);
+                    cmd->IASetVertexBuffers(0, 1, &m.vbv);
+                    cmd->IASetIndexBuffer(&m.ibv);
+                    cmd->DrawIndexedInstanced((UINT)m.indexCount, 1, 0, 0, 0);
+                    stats.worldDrawCalls++;
+                    stats.totalDrawCalls++;
+                }
+            }
+        }
+    }
 
     // Block highlight.
     if (hit.hit) {

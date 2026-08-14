@@ -37,6 +37,7 @@ public:
     RenderStats stats;
 
     ComPtr<ID3D12PipelineState> psoOpaque, psoCutout, psoTranslucent, psoSky, psoHighlight, psoUI, psoBlit;
+    ComPtr<ID3D12PipelineState> psoBlockOpaque, psoBlockTranslucent;
     ComPtr<ID3D12RootSignature> blitRootSignature;
     ComPtr<ID3D12Resource> highlightVB;
     D3D12_VERTEX_BUFFER_VIEW highlightVBV{};
@@ -54,4 +55,8 @@ private:
     void RenderScene(World& world, const SceneState& sc, const HitResult& hit);
     void BlitScene();
     void DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount);
+
+    // Unit-cube mesh per block type, used to draw falling/dynamic blocks.
+    GpuMesh& GetBlockMesh(uint8_t blockId);
+    std::unordered_map<uint8_t, GpuMesh> blockMeshes;
 };

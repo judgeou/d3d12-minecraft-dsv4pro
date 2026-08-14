@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.22)
 project(d3d12_minecraft CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -11,6 +11,11 @@ if(MSVC)
 endif()
 
 set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
+
+# Box3D (3D physics engine, vendored as a subdirectory). Because it is added
+# as a subdirectory, PROJECT_IS_TOP_LEVEL is false inside it, so its samples /
+# tests / benchmarks are not built -- only the core C17 static library.
+add_subdirectory(third_party/box3d)
 
 add_executable(minecraft
   src/main.cpp
@@ -25,6 +30,7 @@ add_executable(minecraft
   src/png.cpp
   src/d3d12_core.cpp
   src/debug_ui.cpp
+  src/physics.cpp
   ${IMGUI_DIR}/imgui.cpp
   ${IMGUI_DIR}/imgui_draw.cpp
   ${IMGUI_DIR}/imgui_tables.cpp
@@ -36,6 +42,7 @@ add_executable(minecraft
 target_include_directories(minecraft PRIVATE src ${IMGUI_DIR})
 
 target_link_libraries(minecraft
+  box3d::box3d
   d3d12
   dxgi
   d3dcompiler

@@ -1,6 +1,8 @@
 #include "world.h"
 #include "noise.h"
 #include "texture_atlas.h"
+#include "physics.h"
+#include <unordered_set>
 
 // ---------------------------------------------------------------------------
 // Terrain height and biome helpers
@@ -80,6 +82,9 @@ void World::SetBlock(int x, int y, int z, uint8_t b) {
     if (lx == CHUNK_X - 1) { Chunk* n = GetChunk(cx + 1, cz); if (n) n->dirty = true; }
     if (lz == 0) { Chunk* n = GetChunk(cx, cz - 1); if (n) n->dirty = true; }
     if (lz == CHUNK_Z - 1) { Chunk* n = GetChunk(cx, cz + 1); if (n) n->dirty = true; }
+    // Keep the physics collider in sync immediately (not waiting for a mesh
+    // rebuild) so the edited voxel is collision-correct this frame.
+    if (physics) physics->SyncChunk(*c);
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +216,10 @@ void World::GenerateChunk(int cx, int cz) {
             }
         }
     }
+
+    // Bake the collider now that all blocks are in place. (Falling blocks are
+    // only triggered by later edits, not by generation-time terrain features.)
+    if (physics) physics->SyncChunk(*c);
 }
 
 bool World::NeighborsReady(int cx, int cz) {
@@ -471,6 +480,134 @@ void World::Update(int pcx, int pcz) {
                     statMeshesBuiltThisFrame++;
                 }
             }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Falling blocks (Box3D dynamic rigid bodies)
+// ---------------------------------------------------------------------------
+
+// After a block was placed/broken, make every block that lost support fall.
+// Rules:
+//   - sand/gravel fall when the block directly below is non-solid (Minecraft);
+//   - other solid blocks fall only when their whole 6-connected solid component
+//     is not connected to bedrock (y==0) -- i.e. an entire floating
+//     shelf/island/column collapses, while anything connected to the ground
+//     (even hanging off a grounded column's side) stays.
+void World::AfterBlockEdit(int x, int y, int z) {
+    if (!physics) return;
+
+    struct IVec3 { int x, y, z; };
+
+    std::vector<IVec3> queue;
+    std::unordered_set<uint64_t> visited;
+    std::unordered_set<uint64_t> touched;
+
+    auto enqueue = [&](int nx, int ny, int nz) {
+        if (ny >= 0 && ny < CHUNK_H) queue.push_back({ nx, ny, nz });
+    };
+
+    auto removeBlock = [&](const IVec3& c, uint8_t b) {
+        int ccx = (int)floorf((float)c.x / CHUNK_X);
+        int ccz = (int)floorf((float)c.z / CHUNK_Z);
+        int lx = c.x - ccx * CHUNK_X;
+        int lz = c.z - ccz * CHUNK_Z;
+        Chunk* ch = GetOrCreateChunk(ccx, ccz);
+        ch->SetBlock(lx, c.y, lz, B_Air);
+        ch->dirty = true;
+        if (lx == 0) { Chunk* n = GetChunk(ccx - 1, ccz); if (n) n->dirty = true; }
+        if (lx == CHUNK_X - 1) { Chunk* n = GetChunk(ccx + 1, ccz); if (n) n->dirty = true; }
+        if (lz == 0) { Chunk* n = GetChunk(ccx, ccz - 1); if (n) n->dirty = true; }
+        if (lz == CHUNK_Z - 1) { Chunk* n = GetChunk(ccx, ccz + 1); if (n) n->dirty = true; }
+        touched.insert(Key(ccx, ccz));
+        physics->SpawnFallingBlock(c.x, c.y, c.z, b);
+    };
+
+    // Flood-fill the 6-connected solid component containing (sx,sy,sz).
+    // Returns true as soon as it reaches bedrock (y==0), which means the
+    // component is grounded (this keeps the search cheap for terrain). The
+    // "-Y" neighbor is pushed last so the depth-first search heads straight
+    // down toward bedrock. Otherwise fills `component` with the whole floating
+    // component and returns false.
+    auto floodComponent = [&](int sx, int sy, int sz, std::vector<IVec3>& component) -> bool {
+        std::vector<IVec3> stack;
+        std::unordered_set<uint64_t> seen;
+        stack.push_back({ sx, sy, sz });
+        seen.insert(PosKey(sx, sy, sz));
+        while (!stack.empty()) {
+            IVec3 c = stack.back();
+            stack.pop_back();
+            if (c.y == 0) return true;   // reached bedrock -> grounded
+            if (c.y < 0 || c.y >= CHUNK_H) continue;
+            uint8_t b = GetBlock(c.x, c.y, c.z);
+            if (!IsSolidBlock(b)) continue;
+            component.push_back(c);
+            // Order matters: push -Y last so it is popped first (fast descent).
+            static const int d[6][3] = { {1,0,0},{-1,0,0},{0,1,0},{0,0,1},{0,0,-1},{0,-1,0} };
+            for (int i = 0; i < 6; i++) {
+                int nx = c.x + d[i][0], ny = c.y + d[i][1], nz = c.z + d[i][2];
+                if (ny < 0 || ny >= CHUNK_H) continue;
+                uint64_t nk = PosKey(nx, ny, nz);
+                if (!seen.count(nk) && IsSolidBlock(GetBlock(nx, ny, nz))) {
+                    seen.insert(nk);
+                    stack.push_back({ nx, ny, nz });
+                }
+            }
+        }
+        return false;
+    };
+
+    // Seed with the edited cell and its six neighbors.
+    enqueue(x, y, z);
+    enqueue(x - 1, y, z); enqueue(x + 1, y, z);
+    enqueue(x, y - 1, z); enqueue(x, y + 1, z);
+    enqueue(x, y, z - 1); enqueue(x, y, z + 1);
+
+    while (!queue.empty()) {
+        IVec3 c = queue.back();
+        queue.pop_back();
+        if (c.y < 0 || c.y >= CHUNK_H) continue;
+        if (visited.count(PosKey(c.x, c.y, c.z))) continue;
+
+        uint8_t b = GetBlock(c.x, c.y, c.z);
+        if (!IsSolidBlock(b)) { visited.insert(PosKey(c.x, c.y, c.z)); continue; }
+
+        bool gravity = (b == B_Sand || b == B_Gravel);
+        bool belowSolid = IsSolidBlock(GetBlock(c.x, c.y - 1, c.z));
+
+        if (gravity) {
+            visited.insert(PosKey(c.x, c.y, c.z));
+            if (!belowSolid) {
+                removeBlock(c, b);
+                enqueue(c.x, c.y + 1, c.z);
+                enqueue(c.x + 1, c.y, c.z); enqueue(c.x - 1, c.y, c.z);
+                enqueue(c.x, c.y, c.z + 1); enqueue(c.x, c.y, c.z - 1);
+            }
+        } else if (belowSolid) {
+            visited.insert(PosKey(c.x, c.y, c.z));
+        } else {
+            std::vector<IVec3> component;
+            bool grounded = floodComponent(c.x, c.y, c.z, component);
+            if (grounded) {
+                visited.insert(PosKey(c.x, c.y, c.z));
+            } else {
+                for (const IVec3& blk : component) {
+                    visited.insert(PosKey(blk.x, blk.y, blk.z));
+                    uint8_t bb = GetBlock(blk.x, blk.y, blk.z);
+                    if (!IsSolidBlock(bb)) continue;
+                    removeBlock(blk, bb);
+                    enqueue(blk.x, blk.y + 1, blk.z);
+                    enqueue(blk.x + 1, blk.y, blk.z); enqueue(blk.x - 1, blk.y, blk.z);
+                    enqueue(blk.x, blk.y, blk.z + 1); enqueue(blk.x, blk.y, blk.z - 1);
+                }
+            }
+        }
+    }
+
+    // Rebuild each affected chunk's collider once (not once per block).
+    for (uint64_t k : touched) {
+        auto it = chunks.find(k);
+        if (it != chunks.end()) physics->SyncChunk(*it->second);
     }
 }
 

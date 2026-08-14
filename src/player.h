@@ -36,8 +36,6 @@ public:
 
     void Update(float dt, const InputState& in);
     HitResult Raycast(float maxDist) const;
-    bool Collides(const float3& p) const;
-    void MoveAxis(const float3& delta);
 
     mat4 ViewMatrix() const {
         float3 eye = EyePos();

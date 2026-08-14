@@ -1,4 +1,12 @@
 #include "player.h"
+#include "physics.h"
+#include <cfloat>
+
+// ---------------------------------------------------------------------------
+// Vector conversion helpers
+// ---------------------------------------------------------------------------
+static b3Vec3 ToB3(const float3& v) { return b3Vec3{ v.x, v.y, v.z }; }
+static float3 FromB3(const b3Vec3& v) { return float3{ v.x, v.y, v.z }; }
 
 float3 Player::Forward() const {
     float cy = cosf(yaw), sy = sinf(yaw);
@@ -6,37 +14,10 @@ float3 Player::Forward() const {
     return { cp * sy, sp, cp * cy };
 }
 
-bool Player::Collides(const float3& p) const {
-    float hw = width * 0.5f;
-    float x0 = p.x - hw, x1 = p.x + hw;
-    float y0 = p.y, y1 = p.y + height;
-    float z0 = p.z - hw, z1 = p.z + hw;
-    int bx0 = (int)floorf(x0), bx1 = (int)floorf(x1);
-    int by0 = (int)floorf(y0), by1 = (int)floorf(y1);
-    int bz0 = (int)floorf(z0), bz1 = (int)floorf(z1);
-    for (int by = by0; by <= by1; by++)
-        for (int bz = bz0; bz <= bz1; bz++)
-            for (int bx = bx0; bx <= bx1; bx++) {
-                if (IsSolidBlock(world->GetBlock(bx, by, bz))) return true;
-            }
-    return false;
-}
-
-void Player::MoveAxis(const float3& delta) {
-    // X
-    float3 np = pos; np.x += delta.x;
-    if (!Collides(np)) pos = np; else vel.x = 0.0f;
-    // Y
-    np = pos; np.y += delta.y;
-    if (!Collides(np)) { pos = np; onGround = false; }
-    else { if (delta.y < 0.0f) onGround = true; vel.y = 0.0f; }
-    // Z
-    np = pos; np.z += delta.z;
-    if (!Collides(np)) pos = np; else vel.z = 0.0f;
-}
-
 void Player::Update(float dt, const InputState& in) {
     if (dt > 0.05f) dt = 0.05f;
+    PhysicsWorld* phys = world ? world->physics : nullptr;
+    if (!phys) return;
 
     float3 fwd = Forward();
     float3 fwdH = Normalize({ fwd.x, 0.0f, fwd.z });
@@ -76,7 +57,56 @@ void Player::Update(float dt, const InputState& in) {
         if (in.space && onGround) vel.y = 8.4f;
     }
 
-    MoveAxis(vel * dt);
+    // --- Box3D character mover (capsule) ---
+    const float radius = width * 0.5f;
+    b3Capsule cap;
+    cap.radius = radius;
+    cap.center1 = b3Vec3{ pos.x, pos.y + radius, pos.z };
+    cap.center2 = b3Vec3{ pos.x, pos.y + height - radius, pos.z };
+
+    b3Vec3 translation = b3Vec3{ vel.x * dt, vel.y * dt, vel.z * dt };
+    b3QueryFilter qf = b3DefaultQueryFilter();
+
+    // 1. Swept cast: how far can the capsule actually travel?
+    float fraction = b3World_CastMover(phys->GetWorldId(), b3Pos_zero, &cap, translation, qf, nullptr, nullptr);
+    b3Vec3 safeDelta = b3Vec3{ fraction * translation.x, fraction * translation.y, fraction * translation.z };
+    cap.center1.x += safeDelta.x; cap.center1.y += safeDelta.y; cap.center1.z += safeDelta.z;
+    cap.center2.x += safeDelta.x; cap.center2.y += safeDelta.y; cap.center2.z += safeDelta.z;
+
+    // 2. Gather contact planes.
+    struct PlaneCtx {
+        b3CollisionPlane planes[16];
+        int count = 0;
+    };
+    PlaneCtx ctx;
+    auto planeCallback = [](b3ShapeId, const b3PlaneResult* plane, int planeCount, void* context) -> bool {
+        PlaneCtx* c = (PlaneCtx*)context;
+        for (int i = 0; i < planeCount && c->count < 16; i++) {
+            b3CollisionPlane cp;
+            cp.plane = plane[i].plane;
+            cp.pushLimit = FLT_MAX;
+            cp.push = 0.0f;
+            cp.clipVelocity = true;
+            c->planes[c->count++] = cp;
+        }
+        return c->count < 16;
+    };
+    b3World_CollideMover(phys->GetWorldId(), b3Pos_zero, &cap, qf, planeCallback, &ctx);
+
+    // 3. Resolve overlap against the gathered planes.
+    b3PlaneSolverResult solve = b3SolvePlanes(b3Vec3_zero, ctx.planes, ctx.count);
+    cap.center1.x += solve.delta.x; cap.center1.y += solve.delta.y; cap.center1.z += solve.delta.z;
+    cap.center2.x += solve.delta.x; cap.center2.y += solve.delta.y; cap.center2.z += solve.delta.z;
+
+    pos = float3{ cap.center1.x, cap.center1.y - radius, cap.center1.z };
+
+    // 4. Determine ground contact and clip velocity.
+    onGround = false;
+    for (int i = 0; i < ctx.count; i++) {
+        if (ctx.planes[i].plane.normal.y > 0.5f) onGround = true;
+    }
+    b3Vec3 clipped = b3ClipVector(ToB3(vel), ctx.planes, ctx.count);
+    vel = FromB3(clipped);
 }
 
 HitResult Player::Raycast(float maxDist) const {

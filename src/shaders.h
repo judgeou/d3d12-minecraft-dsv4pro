@@ -57,6 +57,19 @@ PSIn VSMain_World(VSIn i) {
     return o;
 }
 
+// World vertex shader for dynamic (falling) blocks: the cube mesh is centered
+// on its body origin, and flags.xyz is the body's world position. Rotation is
+// locked, so a translation-only transform is exact.
+PSIn VSMain_Block(VSIn i) {
+    PSIn o;
+    float3 worldPos = i.pos + flags.xyz;
+    o.pos = mul(viewProj, float4(worldPos, 1.0));
+    o.uv = i.uv;
+    o.bright = i.bright;
+    o.worldPos = worldPos;
+    return o;
+}
+
 float4 PSMain_World(PSIn i) : SV_TARGET {
     float4 c = tex.Sample(samp, i.uv);
     float dist = distance(i.worldPos, cameraPos.xyz);

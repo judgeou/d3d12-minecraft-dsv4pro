@@ -6,10 +6,12 @@ static App* s_app = nullptr;
 
 bool App::Init(HINSTANCE hInst, int nCmdShow, int width_, int height_,
                bool screenshotMode_, const char* screenshotPath_, uint32_t seed,
-               float opacity, float renderScale_) {
+               float opacity, float renderScale_, bool selftestMode_) {
     width = width_;
     height = height_;
     screenshotMode = screenshotMode_;
+    selftestMode = selftestMode_;
+    if (selftestMode) screenshotMode = true;   // self-test is headless (no visible window)
     if (screenshotPath_) screenshotPath = screenshotPath_;
     s_app = this;
 
@@ -64,6 +66,8 @@ bool App::Init(HINSTANCE hInst, int nCmdShow, int width_, int height_,
     world.renderDistance = 6;
 
     player.world = &world;
+    world.physics = &physics;
+    physics.Init();
     float sx, sy, sz;
     world.FindSpawn(sx, sy, sz);
     player.pos = { sx, sy, sz };
@@ -155,6 +159,7 @@ void App::UpdateMouseCapture() {
 void App::Shutdown() {
     ReleaseMouse();
     if (g_gpu.device) g_gpu.WaitForGpuIdle();
+    physics.Shutdown();
     debugUI.Shutdown();
 }
 
@@ -244,8 +249,6 @@ void App::Tick() {
     player.pitch -= input.mouseDY * sens;
     player.pitch = Clamp(player.pitch, -1.55f, 1.55f);
 
-    player.Update(dt, input);
-
     int pcx = (int)floorf(player.pos.x / CHUNK_X);
     int pcz = (int)floorf(player.pos.z / CHUNK_Z);
 
@@ -263,11 +266,15 @@ void App::Tick() {
 
     g_gpu.BeginFrame();
     world.Update(pcx, pcz);
+    physics.Step(dt);
+    player.Update(dt, input);
 
     // Block interaction.
     HitResult hit = player.Raycast(6.0f);
     if (input.breakL && hit.hit) {
-        world.SetBlock(hit.x, hit.y, hit.z, B_Air);
+        int bx = hit.x, by = hit.y, bz = hit.z;
+        world.SetBlock(bx, by, bz, B_Air);
+        world.AfterBlockEdit(bx, by, bz);
         hit = player.Raycast(6.0f);
     }
     if (input.placeR && hit.hit) {
@@ -285,6 +292,7 @@ void App::Tick() {
         }
         if (!overlap && world.GetBlock(px, py, pz) == B_Air) {
             world.SetBlock(px, py, pz, blk);
+            world.AfterBlockEdit(px, py, pz);
         }
     }
 
@@ -396,7 +404,83 @@ void App::RunScreenshot() {
     fprintf(stdout, "Wrote screenshot to %s\n", screenshotPath.c_str());
 }
 
+void App::RunSelfTest() {
+    int pcx = (int)floorf(player.pos.x / CHUNK_X);
+    int pcz = (int)floorf(player.pos.z / CHUNK_Z);
+    world.BuildInitial(pcx, pcz);
+
+    fprintf(stdout, "[selftest] spawn=(%.2f,%.2f,%.2f) chunk=(%d,%d) chunks=%d\n",
+            player.pos.x, player.pos.y, player.pos.z, pcx, pcz, (int)world.chunks.size());
+
+    const float dt = 1.0f / 60.0f;
+    InputState noInput;
+
+    // 1. Gravity-only player simulation: the capsule should land and stay put
+    //    (not fall through the baked chunk colliders).
+    float minY = player.pos.y;
+    for (int i = 0; i < 240; i++) {
+        physics.Step(dt);
+        player.Update(dt, noInput);
+        if (player.pos.y < minY) minY = player.pos.y;
+    }
+    fprintf(stdout, "[selftest] player y=%.3f (min %.3f) onGround=%d\n",
+            player.pos.y, minY, (int)player.onGround);
+
+    // 2. Structural-support tests:
+    //    (a) a grounded column with a block hanging off its side -> should STAY
+    //        (its component is connected to the ground);
+    //    (b) a 4-block column floating in mid-air -> should ALL fall (the
+    //        ">=4 blocks together" case that used to stick);
+    //    (c) a floating sand block -> should FALL (gravity rule).
+    int fx = (int)floorf(player.pos.x);
+    int fz = (int)floorf(player.pos.z);
+    int groundY = (int)floorf(player.pos.y) - 1;   // solid block under the feet
+
+    if (groundY + 3 < CHUNK_H) {
+        world.SetBlock(fx, groundY + 1, fz, B_Grass);        // column base (on terrain)
+        world.SetBlock(fx, groundY + 2, fz, B_Grass);        // column middle
+        world.SetBlock(fx, groundY + 3, fz, B_Grass);        // column top
+        world.SetBlock(fx + 1, groundY + 3, fz, B_Grass);    // hangs off the top (should stay)
+        world.AfterBlockEdit(fx + 1, groundY + 3, fz);
+    }
+    int gy = groundY + 6;
+    if (gy + 3 < CHUNK_H) {
+        world.SetBlock(fx + 3, gy, fz, B_Grass);
+        world.SetBlock(fx + 3, gy + 1, fz, B_Grass);
+        world.SetBlock(fx + 3, gy + 2, fz, B_Grass);
+        world.SetBlock(fx + 3, gy + 3, fz, B_Grass);
+        world.AfterBlockEdit(fx + 3, gy, fz);
+    }
+    if (gy + 4 < CHUNK_H) {
+        world.SetBlock(fx + 3, gy + 4, fz, B_Sand);
+        world.AfterBlockEdit(fx + 3, gy + 4, fz);
+    }
+
+    std::vector<DynamicBlockRender> dyn;
+    physics.GatherDynamicBlocks(dyn);
+    fprintf(stdout, "[selftest] spawned %d dynamic block(s) [expect 5: 4-column + 1 sand]\n", (int)dyn.size());
+    fprintf(stdout, "[selftest] column top still in grid: %d\n",
+            world.GetBlock(fx, groundY + 3, fz) == B_Grass);
+    fprintf(stdout, "[selftest] hanging block still in grid: %d\n",
+            world.GetBlock(fx + 1, groundY + 3, fz) == B_Grass);
+
+    for (int i = 0; i < 240; i++) {
+        physics.Step(dt);
+        player.Update(dt, noInput);
+    }
+    physics.GatherDynamicBlocks(dyn);
+    fprintf(stdout, "[selftest] after 240 steps: %d dynamic block(s)\n", (int)dyn.size());
+    for (auto& d : dyn)
+        fprintf(stdout, "[selftest]     block=%d pos=(%.2f,%.2f,%.2f)\n", d.blockId, d.x, d.y, d.z);
+
+    fprintf(stdout, "[selftest] done\n");
+}
+
 int App::Run() {
+    if (selftestMode) {
+        RunSelfTest();
+        return 0;
+    }
     if (screenshotMode) {
         RunScreenshot();
         return 0;

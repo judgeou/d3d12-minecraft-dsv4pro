@@ -5,12 +5,13 @@
 #include "world.h"
 #include "player.h"
 #include "debug_ui.h"
+#include "physics.h"
 
 class App {
 public:
     bool Init(HINSTANCE hInst, int nCmdShow, int width, int height,
               bool screenshotMode, const char* screenshotPath, uint32_t seed,
-              float opacity, float renderScale);
+              float opacity, float renderScale, bool selftestMode);
     int Run();
     void Shutdown();
 
@@ -24,6 +25,7 @@ private:
     void HandleInput();
     void Tick();
     void RunScreenshot();
+    void RunSelfTest();
     void CaptureMouse();
     void ReleaseMouse();
     void ReclipCursor();
@@ -37,11 +39,13 @@ private:
 
     HWND hwnd = nullptr;
     bool screenshotMode = false;
+    bool selftestMode = false;
     std::string screenshotPath;
     int width = 1280, height = 720;
 
     World world;
     Player player;
+    PhysicsWorld physics;
     Renderer renderer;
     DebugUI debugUI;
 

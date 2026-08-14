@@ -84,6 +84,12 @@ public:
     // Pending upload resources kept alive until their frame fence completes.
     std::vector<ComPtr<ID3D12Resource>> pendingUploads[kMaxFrameCount];
 
+    // Mesh upload statistics (reset per frame in BeginFrame).
+    uint32_t uploadsThisFrame = 0;
+    uint64_t bytesUploadedThisFrame = 0;
+    uint64_t totalUploads = 0;
+    uint64_t totalBytesUploaded = 0;
+
     bool Init(HWND hwnd, UINT w, UINT h, bool transparent);
     void SetOpacity(float opacity);   // 0.0 transparent .. 1.0 opaque (DirectComposition)
     void Resize(UINT w, UINT h);

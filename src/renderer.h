@@ -19,9 +19,20 @@ struct SceneState {
 // Compute sky/sun/fog colors from the time of day (0..1).
 void ComputeSky(float time, SceneState& s);
 
+// Draw-call counts collected by Renderer::Render (one frame's worth).
+struct RenderStats {
+    int skyDrawCalls = 0;
+    int worldDrawCalls = 0;
+    int highlightDrawCalls = 0;
+    int uiDrawCalls = 0;
+    int totalDrawCalls = 0;
+};
+
 class Renderer {
 public:
     struct UIVertex { float x, y, u, v; };
+
+    RenderStats stats;
 
     ComPtr<ID3D12PipelineState> psoOpaque, psoCutout, psoTranslucent, psoSky, psoHighlight, psoUI;
     ComPtr<ID3D12Resource> highlightVB;

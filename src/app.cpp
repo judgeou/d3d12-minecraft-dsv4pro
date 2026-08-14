@@ -50,6 +50,11 @@ bool App::Init(HINSTANCE hInst, int nCmdShow, int width_, int height_,
     renderer.Init();
     if (transparent) g_gpu.SetOpacity(Clamp(opacity, 0.0f, 1.0f));
 
+    if (!screenshotMode && !debugUI.Init(hwnd)) {
+        LogError("DebugUI::Init failed");
+        return false;
+    }
+
     noise::SetSeed(seed);
     world.renderDistance = 6;
 
@@ -117,9 +122,11 @@ void App::CenterCursor() {
         SetCursorPos(c.x, c.y);
 }
 
-// ESC: release the mouse instead of quitting; press ESC again to re-capture.
-void App::ToggleMouseCapture() {
-    if (mouseCaptured) {
+// ESC: toggle the performance panel. While it is open the cursor is released so
+// the user can inspect the panel; closing it re-captures the mouse and resumes.
+void App::TogglePerfPanel() {
+    showPerfPanel = !showPerfPanel;
+    if (showPerfPanel) {
         mouseWanted = false;
         ReleaseMouse();
         CenterCursor();   // cursor reappears at the window center
@@ -132,6 +139,7 @@ void App::ToggleMouseCapture() {
 void App::Shutdown() {
     ReleaseMouse();
     if (g_gpu.device) g_gpu.WaitForGpuIdle();
+    debugUI.Shutdown();
 }
 
 void App::BuildScene(SceneState& sc) {
@@ -148,6 +156,18 @@ void App::BuildScene(SceneState& sc) {
 
 void App::HandleInput() {
     input = InputState();
+
+    // While the perf panel is open the cursor is free and the game ignores input
+    // (the world keeps streaming, so the panel reads live values).
+    if (showPerfPanel) {
+        auto keyDown = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
+        mouseDX = 0; mouseDY = 0;
+        wheelDelta = 0;
+        prevL = keyDown(VK_LBUTTON);
+        prevR = keyDown(VK_RBUTTON);
+        prevF = keyDown('F');
+        return;
+    }
 
     auto keyDown = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
     input.w = keyDown('W'); input.a = keyDown('A');
@@ -246,7 +266,64 @@ void App::Tick() {
     BuildScene(sc);
 
     renderer.Render(world, sc, hit, hotbarSlot, hotbar, 9);
+
+    // Dear ImGui performance panel, drawn on top of the scene.
+    DebugStats stats;
+    GatherStats(stats, dt * 1000.0f);
+    debugUI.NewFrame(dt * 1000.0f);
+    if (showPerfPanel) debugUI.Draw(stats);
+    debugUI.Render();
+
     g_gpu.EndFrame();
+}
+
+void App::GatherStats(DebugStats& s, float dtMs) {
+    s = DebugStats{};
+    s.frameTimeMs = dtMs;
+    s.fps = dtMs > 0.0f ? 1000.0f / dtMs : 0.0f;
+
+    // Draw calls collected by the renderer this frame.
+    const RenderStats& rs = renderer.stats;
+    s.skyDrawCalls = rs.skyDrawCalls;
+    s.worldDrawCalls = rs.worldDrawCalls;
+    s.highlightDrawCalls = rs.highlightDrawCalls;
+    s.uiDrawCalls = rs.uiDrawCalls;
+    s.gameDrawCalls = rs.totalDrawCalls;
+    s.imguiDrawCalls = debugUI.LastImguiDrawCalls();
+    s.totalDrawCalls = s.gameDrawCalls + s.imguiDrawCalls;
+
+    // World / streaming.
+    s.renderDistance = world.renderDistance;
+    s.chunksGeneratedThisFrame = world.statChunksGeneratedThisFrame;
+    s.meshesBuiltThisFrame = world.statMeshesBuiltThisFrame;
+    for (auto& kv : world.chunks) {
+        Chunk* c = kv.second.get();
+        s.chunksLoaded++;
+        if (c->generated) s.chunksGenerated++;
+        if (c->hasMesh) {
+            s.chunksMeshed++;
+            s.totalVertices += c->mesh.vertexCount;
+            s.totalIndices += c->mesh.indexCount;
+        }
+        if (c->dirty) {
+            s.chunksDirty++;
+            if (world.NeighborsReady(c->cx, c->cz)) s.meshBuildQueue++;
+        }
+    }
+
+    // Uploads.
+    s.uploadsThisFrame = g_gpu.uploadsThisFrame;
+    s.bytesUploadedThisFrame = g_gpu.bytesUploadedThisFrame;
+    s.totalUploads = g_gpu.totalUploads;
+    s.totalBytesUploaded = g_gpu.totalBytesUploaded;
+
+    // Player / scene.
+    s.playerX = player.pos.x;
+    s.playerY = player.pos.y;
+    s.playerZ = player.pos.z;
+    s.playerChunkX = (int)floorf(player.pos.x / CHUNK_X);
+    s.playerChunkZ = (int)floorf(player.pos.z / CHUNK_Z);
+    s.dayTime = dayTime;
 }
 
 void App::RunScreenshot() {
@@ -308,6 +385,10 @@ int App::Run() {
 }
 
 LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    // Give ImGui first chance at the message (mouse/keyboard/cursor handling).
+    if (s_app && s_app->debugUI.WndProcHandler(hwnd, msg, wParam, lParam))
+        return true;
+
     switch (msg) {
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -354,7 +435,7 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_KEYDOWN:
         // Only act on the initial press (ignore key auto-repeat, bit 30).
         if (wParam == VK_ESCAPE && s_app && !(lParam & 0x40000000))
-            s_app->ToggleMouseCapture();
+            s_app->TogglePerfPanel();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);

@@ -4,6 +4,7 @@
 #include "renderer.h"
 #include "world.h"
 #include "player.h"
+#include "debug_ui.h"
 
 class App {
 public:
@@ -27,7 +28,8 @@ private:
     void ReleaseMouse();
     void ReclipCursor();
     void CenterCursor();
-    void ToggleMouseCapture();
+    void TogglePerfPanel();
+    void GatherStats(DebugStats& s, float dtMs);
 
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 
@@ -39,6 +41,7 @@ private:
     World world;
     Player player;
     Renderer renderer;
+    DebugUI debugUI;
 
     InputState input;
     uint8_t hotbar[9] = { B_Grass, B_Dirt, B_Stone, B_Cobblestone, B_Planks,
@@ -51,7 +54,8 @@ private:
     bool prevL = false, prevR = false, prevF = false;
     bool running = true;
     bool mouseCaptured = false;
-    bool mouseWanted = true;   // false after ESC releases the mouse
+    bool mouseWanted = true;   // false while the ESC perf panel is open
+    bool showPerfPanel = false;
 
     LARGE_INTEGER perfFreq{}, lastTime{};
 };

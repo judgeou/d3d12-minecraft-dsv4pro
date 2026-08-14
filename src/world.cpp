@@ -442,6 +442,8 @@ void World::BuildInitial(int pcx, int pcz) {
 
 void World::Update(int pcx, int pcz) {
     int R = renderDistance;
+    statChunksGeneratedThisFrame = 0;
+    statMeshesBuiltThisFrame = 0;
     // Generate missing chunks.
     for (int dz = -R; dz <= R; dz++)
         for (int dx = -R; dx <= R; dx++) {
@@ -451,6 +453,7 @@ void World::Update(int pcx, int pcz) {
             if (!c->generated) {
                 GenerateChunk(cx, cz);
                 c->dirty = true;
+                statChunksGeneratedThisFrame++;
             }
         }
     // Build a few dirty meshes per frame (closest first).
@@ -465,6 +468,7 @@ void World::Update(int pcx, int pcz) {
                     BuildChunkMesh(*c);
                     c->dirty = false;
                     budget--;
+                    statMeshesBuiltThisFrame++;
                 }
             }
     }

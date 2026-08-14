@@ -10,6 +10,8 @@ if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
+set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
+
 add_executable(minecraft
   src/main.cpp
   src/app.cpp
@@ -22,9 +24,16 @@ add_executable(minecraft
   src/texture_atlas.cpp
   src/png.cpp
   src/d3d12_core.cpp
+  src/debug_ui.cpp
+  ${IMGUI_DIR}/imgui.cpp
+  ${IMGUI_DIR}/imgui_draw.cpp
+  ${IMGUI_DIR}/imgui_tables.cpp
+  ${IMGUI_DIR}/imgui_widgets.cpp
+  ${IMGUI_DIR}/imgui_impl_win32.cpp
+  ${IMGUI_DIR}/imgui_impl_dx12.cpp
 )
 
-target_include_directories(minecraft PRIVATE src)
+target_include_directories(minecraft PRIVATE src ${IMGUI_DIR})
 
 target_link_libraries(minecraft
   d3d12

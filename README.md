@@ -19,6 +19,7 @@
   - 逐顶点环境光遮蔽（AO）+ 各面方向明暗（顶面最亮、底面最暗）。
   - 天空渐变 + 太阳 + 月亮、昼夜循环（约 2 分钟一昼夜）、与天空一致的雾效。
   - 准星、目标方块黑色线框高亮、9 格快捷栏 UI（带图标与选中框）。
+  - 内置 **Dear ImGui** 性能面板（`Esc` 开关）：实时显示帧时间/帧率、绘制调用、流送队列、上传统计与几何统计。
 - **玩家**：第一人称相机，AABB 碰撞，重力、跳跃、疾跑、飞行、游泳。
 - **交互**：射线拾取（DDA voxel traversal），左键破坏、右键放置方块。
 
@@ -50,7 +51,7 @@ cmake --build build
 
 > 使用 Ninja 生成器是为了自动适配任意版本的 Visual Studio（2022 / 2026 及以后）。README 原先的 `-G "Visual Studio 17 2022" -A x64` 只匹配 VS 2022，而 CMake 3.29 尚无对应更新版本 VS 的生成器，在只装了新版 VS 的机器上会找不到工具链。
 
-> 本项目仅依赖 Windows SDK（d3d12 / dxgi / d3dcompiler 等），无任何第三方库。着色器以字符串内嵌在 `src/shaders.h`，运行时用 D3DCompile 编译为 SM5.0。
+> 本项目依赖 Windows SDK（d3d12 / dxgi / d3dcompiler 等），并将 **Dear ImGui** 以源码形式内置在 `third_party/imgui`（仅 Win32 与 DX12 两个后端），用于性能面板。着色器以字符串内嵌在 `src/shaders.h`，运行时用 D3DCompile 编译为 SM5.0。
 
 ---
 
@@ -94,7 +95,7 @@ build\minecraft.exe --screenshot shot.png --width 1920 --height 1080 --seed 1337
 | `鼠标左键` | 破坏方块 |
 | `鼠标右键` | 放置方块 |
 | `1`–`9` / 滚轮 | 选择快捷栏 |
-| `Esc` | 释放鼠标（再按一次重新锁定）；释放后可点击窗口关闭按钮或按 `Alt+F4` 退出 |
+| `Esc` | 显示/隐藏性能面板（同时释放/重新锁定鼠标）；面板显示帧时间、绘制调用、流送队列、上传统计等实时数据 |
 
 快捷栏物品：草方块、泥土、石头、圆石、木板、橡木原木、橡树树叶、玻璃、沙子。
 
@@ -114,6 +115,7 @@ src/
   texture_atlas.h/.cpp 程序化 16×16 纹理图集生成 + mipmap
   block.h/.cpp        方块类型定义与面纹理映射
   d3d12_core.h/.cpp   D3D12 设备/交换链/同步/缓冲上传
+  debug_ui.h/.cpp     Dear ImGui（Win32 + DX12 后端）封装与性能面板
   math3d.h            向量与矩阵（列主序，透视/正交/观察/求逆）
   shaders.h           内嵌 HLSL（SM5.0）
   png.h/.cpp          极简 PNG 编码器（无压缩 deflate）

@@ -215,6 +215,8 @@ void Renderer::Render(World& world, const SceneState& sc, const HitResult& hit,
     int fi = g_gpu.frameIndex;
     UINT w = g_gpu.width, h = g_gpu.height;
 
+    stats = RenderStats{};
+
     // Transition back buffer to render target.
     D3D12_RESOURCE_BARRIER b = {};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -261,6 +263,8 @@ void Renderer::Render(World& world, const SceneState& sc, const HitResult& hit,
     cmd->SetPipelineState(psoSky.Get());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->DrawInstanced(3, 1, 0, 0);
+    stats.skyDrawCalls++;
+    stats.totalDrawCalls++;
 
     // World.
     int R = world.renderDistance;
@@ -285,6 +289,8 @@ void Renderer::Render(World& world, const SceneState& sc, const HitResult& hit,
             cmd->IASetVertexBuffers(0, 1, &c.mesh.vbv);
             cmd->IASetIndexBuffer(&c.mesh.ibv);
             cmd->DrawIndexedInstanced(c.indexCount[pass], 1, c.indexOffset[pass], 0, 0);
+            stats.worldDrawCalls++;
+            stats.totalDrawCalls++;
         }
     };
 
@@ -302,6 +308,8 @@ void Renderer::Render(World& world, const SceneState& sc, const HitResult& hit,
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
         cmd->IASetVertexBuffers(0, 1, &highlightVBV);
         cmd->DrawInstanced(24, 1, 0, 0);
+        stats.highlightDrawCalls++;
+        stats.totalDrawCalls++;
     }
 
     DrawUI(hotbarSlot, hotbar, hotbarCount);
@@ -340,6 +348,8 @@ void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
         dc.flags[0] = useTex ? 1.0f : 0.0f;
         cmd->SetGraphicsRoot32BitConstants(1, 8, &dc, 0);
         cmd->DrawInstanced(6, 1, start, 0);
+        stats.uiDrawCalls++;
+        stats.totalDrawCalls++;
     };
 
     // Crosshair.

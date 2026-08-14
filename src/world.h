@@ -6,6 +6,10 @@ class World {
 public:
     int renderDistance = 6; // chunk radius
 
+    // Per-frame streaming counters, refreshed at the start of Update().
+    int statChunksGeneratedThisFrame = 0;
+    int statMeshesBuiltThisFrame = 0;
+
     std::unordered_map<uint64_t, std::unique_ptr<Chunk>> chunks;
 
     static inline uint64_t Key(int cx, int cz) {

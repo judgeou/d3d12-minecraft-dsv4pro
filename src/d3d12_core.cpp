@@ -336,6 +336,8 @@ void GpuContext::BeginFrame() {
     CHECK_HR(allocators[frameIndex]->Reset());
     CHECK_HR(cmdList->Reset(allocators[frameIndex].Get(), nullptr));
     pendingUploads[frameIndex].clear();
+    uploadsThisFrame = 0;
+    bytesUploadedThisFrame = 0;
 }
 
 void GpuContext::EndFrame() {
@@ -496,6 +498,11 @@ void GpuContext::UploadMesh(const void* vdata, UINT vstride, UINT vcount,
 
     pendingUploads[frameIndex].push_back(vup);
     pendingUploads[frameIndex].push_back(iup);
+
+    uploadsThisFrame++;
+    bytesUploadedThisFrame += vbSize + ibSize;
+    totalUploads++;
+    totalBytesUploaded += vbSize + ibSize;
 
     out.vbv.BufferLocation = out.vb->GetGPUVirtualAddress();
     out.vbv.StrideInBytes = vstride;

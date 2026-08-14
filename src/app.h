@@ -8,7 +8,8 @@
 class App {
 public:
     bool Init(HINSTANCE hInst, int nCmdShow, int width, int height,
-              bool screenshotMode, const char* screenshotPath, uint32_t seed);
+              bool screenshotMode, const char* screenshotPath, uint32_t seed,
+              float opacity);
     int Run();
     void Shutdown();
 

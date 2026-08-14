@@ -1,13 +1,14 @@
 #include "app.h"
 
-// Command line: [--screenshot out.png] [--width N] [--height N] [--seed N]
+// Command line: [--screenshot out.png] [--width N] [--height N] [--seed N] [--opacity F]
 int main() {
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     int nCmdShow = SW_SHOW;
-    int width = 1280, height = 720;
+    int width = 1280 / 2, height = 720 / 2;
     uint32_t seed = 1337;
     bool screenshot = false;
     const char* shotPath = nullptr;
+    float opacity = 1.0f;   // default opaque (same as before); --opacity 0.0=transparent .. 1.0=opaque
 
     std::string cmd = GetCommandLineA();
     // Tokenize.
@@ -30,11 +31,14 @@ int main() {
             height = atoi(args[++a].c_str());
         } else if (args[a] == "--seed" && a + 1 < args.size()) {
             seed = (uint32_t)strtoul(args[++a].c_str(), nullptr, 10);
+        } else if (args[a] == "--opacity" && a + 1 < args.size()) {
+            opacity = (float)atof(args[++a].c_str());
         }
     }
 
     App app;
-    if (!app.Init(hInst, nCmdShow, width, height, screenshot, shotPath, seed)) {
+    if (!app.Init(hInst, nCmdShow, width, height, screenshot, shotPath, seed, opacity)) {
+        LogError("App::Init failed (see earlier entries for the specific cause)");
         MessageBoxA(nullptr, "Failed to initialize the application.", "Error", MB_ICONERROR);
         return 1;
     }

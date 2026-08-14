@@ -8,11 +8,13 @@
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
 #include <dxgiformat.h>
+#include <dcomp.h>
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdarg>
 #include <math.h>
 #include <vector>
 #include <string>
@@ -27,8 +29,30 @@ using Microsoft::WRL::ComPtr;
 #define M_PI 3.14159265358979323846
 #endif
 
+// Append one line to error.log in the current working directory.
+inline void LogError(const char* fmt, ...) {
+    FILE* f = nullptr;
+    if (fopen_s(&f, "error.log", "a") != 0 || !f) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fprintf(f, "[%04d-%02d-%02d %02d:%02d:%02d] ",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fflush(f);
+    fclose(f);
+}
+
 inline void ThrowIfFailed(HRESULT hr, const char* what) {
     if (FAILED(hr)) {
+        char sys[512] = "";
+        FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                       nullptr, (DWORD)hr, 0, sys, sizeof(sys), nullptr);
+        LogError("HRESULT 0x%08X failed at %s | %s",
+                 (unsigned)hr, what, sys[0] ? sys : "(no system message)");
         char buf[512];
         snprintf(buf, sizeof(buf), "HRESULT 0x%08X failed at %s", (unsigned)hr, what);
         MessageBoxA(nullptr, buf, "Fatal error", MB_ICONERROR);

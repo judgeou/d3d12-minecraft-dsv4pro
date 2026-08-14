@@ -27,8 +27,8 @@ public:
     ComPtr<ID3D12Resource> highlightVB;
     D3D12_VERTEX_BUFFER_VIEW highlightVBV{};
 
-    ComPtr<ID3D12Resource> uiVB[GpuContext::kFrameCount];
-    UIVertex* uiData[GpuContext::kFrameCount] = {};
+    ComPtr<ID3D12Resource> uiVB[GpuContext::kMaxFrameCount];
+    UIVertex* uiData[GpuContext::kMaxFrameCount] = {};
     UINT uiCapacity = 0;
 
     void Init();

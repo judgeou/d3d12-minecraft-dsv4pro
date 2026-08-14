@@ -52,10 +52,12 @@ D3D12_RESOURCE_DESC BufferDesc(UINT64 size) {
 
 } // namespace
 
-bool GpuContext::Init(HWND hwnd_, UINT w, UINT h) {
+bool GpuContext::Init(HWND hwnd_, UINT w, UINT h, bool transparent) {
     hwnd = hwnd_;
     width = w;
     height = h;
+    useComposition = transparent;
+    frameCount = transparent ? 2 : 3;   // composition swap chains are limited to 2 buffers
 
     ComPtr<IDXGIFactory4> factory;
     CHECK_HR(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)));
@@ -90,18 +92,50 @@ bool GpuContext::Init(HWND hwnd_, UINT w, UINT h) {
     sc.SampleDesc.Count = 1;
     sc.SampleDesc.Quality = 0;
     sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sc.BufferCount = kFrameCount;
+    sc.BufferCount = frameCount;
     sc.Scaling = DXGI_SCALING_STRETCH;
     sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
     sc.Flags = 0;
 
     ComPtr<IDXGISwapChain1> sc1;
-    CHECK_HR(factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &sc, nullptr, nullptr, &sc1));
+    if (useComposition) {
+        CHECK_HR(factory->CreateSwapChainForComposition(queue.Get(), &sc, nullptr, &sc1));
+    } else {
+        CHECK_HR(factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &sc, nullptr, nullptr, &sc1));
+    }
     CHECK_HR(sc1.As(&swapChain));
 
+    // Set up DirectComposition for whole-window opacity (modern flip-model
+    // path). This is best-effort: if DComp is unavailable the window simply
+    // stays opaque, and the app keeps running.
+    if (useComposition) {
+        HRESULT dhr = DCompositionCreateDevice2(nullptr, IID_PPV_ARGS(&dcompDesktop));
+        if (FAILED(dhr)) {
+            LogError("DCompositionCreateDevice2 failed (0x%08X); window opacity disabled", (unsigned)dhr);
+        } else {
+            const char* step = nullptr;
+            HRESULT hr = E_FAIL;
+            ComPtr<IDCompositionVisual2> visual;
+            if (FAILED(hr = dcompDesktop->CreateTargetForHwnd(hwnd, TRUE, &dcompTarget))) step = "CreateTargetForHwnd";
+            else if (FAILED(hr = dcompDesktop->CreateVisual(&visual))) step = "CreateVisual";
+            else if (FAILED(hr = visual.As(&dcompVisual))) step = "As(IDCompositionVisual3)";
+            else if (FAILED(hr = dcompVisual->SetContent(swapChain.Get()))) step = "SetContent";
+            else if (FAILED(hr = dcompTarget->SetRoot(dcompVisual.Get()))) step = "SetRoot";
+            if (step) {
+                LogError("DirectComposition step '%s' failed (0x%08X); window opacity disabled", step, (unsigned)hr);
+                dcompVisual.Reset();
+                dcompTarget.Reset();
+                dcompDesktop.Reset();
+            } else {
+                dcompVisual->SetOpacity(1.0f);
+                dcompDesktop->Commit();
+            }
+        }
+    }
+
     D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
-    rtvHeapDesc.NumDescriptors = kFrameCount;
+    rtvHeapDesc.NumDescriptors = frameCount;
     rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     CHECK_HR(device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&rtvHeap)));
@@ -121,7 +155,7 @@ bool GpuContext::Init(HWND hwnd_, UINT w, UINT h) {
 
     // Create render target views.
     D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    for (UINT i = 0; i < kFrameCount; i++) {
+    for (UINT i = 0; i < (UINT)frameCount; i++) {
         CHECK_HR(swapChain->GetBuffer(i, IID_PPV_ARGS(&rtv[i])));
         device->CreateRenderTargetView(rtv[i].Get(), nullptr, rtvHandle);
         rtvHandle.ptr += rtvDescSize;
@@ -132,7 +166,7 @@ bool GpuContext::Init(HWND hwnd_, UINT w, UINT h) {
     CHECK_HR(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
     fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
 
-    for (int i = 0; i < kFrameCount; i++)
+    for (int i = 0; i < frameCount; i++)
         CHECK_HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocators[i])));
     CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0].Get(), nullptr, IID_PPV_ARGS(&cmdList)));
     cmdList->Close();
@@ -188,15 +222,18 @@ bool GpuContext::Init(HWND hwnd_, UINT w, UINT h) {
         ComPtr<ID3DBlob> sig, err;
         HRESULT hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
         if (FAILED(hr)) {
-            if (err) OutputDebugStringA((const char*)err->GetBufferPointer());
+            if (err) {
+                LogError("SerializeRootSignature failed:\n%.1500s", (const char*)err->GetBufferPointer());
+                OutputDebugStringA((const char*)err->GetBufferPointer());
+            }
             ThrowIfFailed(hr, "SerializeRootSignature");
         }
         CHECK_HR(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rootSignature)));
     }
 
-    // Constant buffer upload heap (3 frame slots of 512 bytes).
+    // Constant buffer upload heap (per-frame slots of 512 bytes).
     {
-        D3D12_RESOURCE_DESC rd = BufferDesc((UINT64)kFrameCount * kCbSlot);
+        D3D12_RESOURCE_DESC rd = BufferDesc((UINT64)kMaxFrameCount * kCbSlot);
         CHECK_HR(device->CreateCommittedResource(&UploadHeap(), D3D12_HEAP_FLAG_NONE, &rd,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cbUpload)));
         CHECK_HR(cbUpload->Map(0, nullptr, (void**)&cbData));
@@ -230,15 +267,22 @@ void GpuContext::CreateDepthBuffer() {
     device->CreateDepthStencilView(depthBuffer.Get(), nullptr, dsvHeap->GetCPUDescriptorHandleForHeapStart());
 }
 
+void GpuContext::SetOpacity(float opacity) {
+    if (dcompVisual) {
+        dcompVisual->SetOpacity(opacity);
+        if (dcompDesktop) dcompDesktop->Commit();
+    }
+}
+
 void GpuContext::Resize(UINT w, UINT h) {
     if (w == 0 || h == 0) return;
     WaitForGpuIdle();
-    for (int i = 0; i < kFrameCount; i++) rtv[i].Reset();
+    for (int i = 0; i < frameCount; i++) rtv[i].Reset();
     width = w;
     height = h;
-    CHECK_HR(swapChain->ResizeBuffers(kFrameCount, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0));
+    CHECK_HR(swapChain->ResizeBuffers(frameCount, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0));
     D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    for (UINT i = 0; i < kFrameCount; i++) {
+    for (UINT i = 0; i < (UINT)frameCount; i++) {
         CHECK_HR(swapChain->GetBuffer(i, IID_PPV_ARGS(&rtv[i])));
         device->CreateRenderTargetView(rtv[i].Get(), nullptr, rtvHandle);
         rtvHandle.ptr += rtvDescSize;

@@ -35,6 +35,7 @@ ComPtr<ID3DBlob> CompileShader(const char* entry, const char* target) {
                             entry, target, 0, 0, &code, &err);
     if (FAILED(hr)) {
         if (err) {
+            LogError("Shader %s compile failed:\n%.1500s", entry, (const char*)err->GetBufferPointer());
             char buf[2048];
             snprintf(buf, sizeof(buf), "Shader %s failed:\n%.1500s", entry, (const char*)err->GetBufferPointer());
             MessageBoxA(nullptr, buf, "Shader compile error", MB_ICONERROR);
@@ -201,7 +202,7 @@ void Renderer::CreateUiBuffers() {
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     rd.Width = size; rd.Height = 1; rd.DepthOrArraySize = 1;
     rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    for (int i = 0; i < GpuContext::kFrameCount; i++) {
+    for (int i = 0; i < g_gpu.frameCount; i++) {
         CHECK_HR(g_gpu.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uiVB[i])));
         CHECK_HR(uiVB[i]->Map(0, nullptr, (void**)&uiData[i]));

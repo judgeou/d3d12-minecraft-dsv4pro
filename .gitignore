@@ -11,6 +11,9 @@
 # Generated screenshots (output of --screenshot mode)
 *.png
 
+# Error log written by HRESULT diagnostics
+error.log
+
 # IDE
 .vs/
 .vscode/

@@ -39,14 +39,23 @@ struct GpuMesh {
 
 class GpuContext {
 public:
-    static const int kFrameCount = 3;
+    // Triple buffering for the opaque HWND path; the DirectComposition
+    // (transparent) path is limited to 2 buffers.
+    static const int kMaxFrameCount = 3;
+    int frameCount = 3;         // runtime: 3 = opaque HWND, 2 = DirectComposition
+    bool useComposition = false;
 
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<IDXGISwapChain3> swapChain;
+
+    // DirectComposition visual used for whole-window opacity.
+    ComPtr<IDCompositionDesktopDevice> dcompDesktop;
+    ComPtr<IDCompositionTarget> dcompTarget;
+    ComPtr<IDCompositionVisual3> dcompVisual;
     ComPtr<ID3D12GraphicsCommandList> cmdList;
-    ComPtr<ID3D12CommandAllocator> allocators[kFrameCount];
-    ComPtr<ID3D12Resource> rtv[kFrameCount];
+    ComPtr<ID3D12CommandAllocator> allocators[kMaxFrameCount];
+    ComPtr<ID3D12Resource> rtv[kMaxFrameCount];
     ComPtr<ID3D12Resource> depthBuffer;
     ComPtr<ID3D12DescriptorHeap> rtvHeap;
     ComPtr<ID3D12DescriptorHeap> dsvHeap;
@@ -55,7 +64,7 @@ public:
     ComPtr<ID3D12RootSignature> rootSignature;
 
     ComPtr<ID3D12Fence> fence;
-    uint64_t fenceValues[kFrameCount] = { 0, 0, 0 };
+    uint64_t fenceValues[kMaxFrameCount] = {};
     uint64_t fenceValue = 0;
     HANDLE fenceEvent = nullptr;
 
@@ -73,9 +82,10 @@ public:
     D3D12_GPU_VIRTUAL_ADDRESS cbGpuBase = 0;
 
     // Pending upload resources kept alive until their frame fence completes.
-    std::vector<ComPtr<ID3D12Resource>> pendingUploads[kFrameCount];
+    std::vector<ComPtr<ID3D12Resource>> pendingUploads[kMaxFrameCount];
 
-    bool Init(HWND hwnd, UINT w, UINT h);
+    bool Init(HWND hwnd, UINT w, UINT h, bool transparent);
+    void SetOpacity(float opacity);   // 0.0 transparent .. 1.0 opaque (DirectComposition)
     void Resize(UINT w, UINT h);
     void BeginFrame();
     void EndFrame();

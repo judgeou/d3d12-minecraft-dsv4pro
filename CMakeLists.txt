@@ -31,6 +31,7 @@ target_link_libraries(minecraft
   dxgi
   d3dcompiler
   dxguid
+  dcomp
   winmm
   user32
   gdi32

@@ -5,12 +5,17 @@
 static App* s_app = nullptr;
 
 bool App::Init(HINSTANCE hInst, int nCmdShow, int width_, int height_,
-               bool screenshotMode_, const char* screenshotPath_, uint32_t seed) {
+               bool screenshotMode_, const char* screenshotPath_, uint32_t seed,
+               float opacity) {
     width = width_;
     height = height_;
     screenshotMode = screenshotMode_;
     if (screenshotPath_) screenshotPath = screenshotPath_;
     s_app = this;
+
+    // Only opt into DirectComposition when actual transparency is requested;
+    // otherwise keep the original opaque HWND (DirectFlip) path untouched.
+    bool transparent = !screenshotMode && Clamp(opacity, 0.0f, 1.0f) < 1.0f;
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
@@ -18,21 +23,32 @@ bool App::Init(HINSTANCE hInst, int nCmdShow, int width_, int height_,
     wc.hInstance = hInst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    wc.hbrBackground = nullptr;
     wc.lpszClassName = L"D3D12MinecraftWindow";
-    if (!RegisterClassExW(&wc)) return false;
+    if (!RegisterClassExW(&wc)) {
+        LogError("RegisterClassExW failed, GetLastError=%lu", GetLastError());
+        return false;
+    }
 
     RECT rc = { 0, 0, (LONG)width, (LONG)height };
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    hwnd = CreateWindowExW(0, wc.lpszClassName, L"Minecraft (D3D12)",
+    // WS_EX_NOREDIRECTIONBITMAP is only needed (and only valid) for the
+    // DirectComposition path; the opaque path must use a plain window.
+    hwnd = CreateWindowExW(transparent ? WS_EX_NOREDIRECTIONBITMAP : 0,
+        wc.lpszClassName, L"Minecraft (D3D12)",
         WS_OVERLAPPEDWINDOW, 0, 0,
         rc.right - rc.left, rc.bottom - rc.top,
         nullptr, nullptr, hInst, nullptr);
-    if (!hwnd) return false;
+    if (!hwnd) {
+        LogError("CreateWindowExW failed, GetLastError=%lu", GetLastError());
+        return false;
+    }
 
     if (!screenshotMode) ShowWindow(hwnd, nCmdShow);
 
-    if (!g_gpu.Init(hwnd, width, height)) return false;
+    if (!g_gpu.Init(hwnd, width, height, transparent)) return false;
     renderer.Init();
+    if (transparent) g_gpu.SetOpacity(Clamp(opacity, 0.0f, 1.0f));
 
     noise::SetSeed(seed);
     world.renderDistance = 6;

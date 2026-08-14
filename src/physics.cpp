@@ -196,12 +196,50 @@ b3BodyId PhysicsWorld::CreateDynamicCube(float cx, float cy, float cz) {
 }
 
 void PhysicsWorld::SpawnFallingBlock(int x, int y, int z, uint8_t blockId) {
-    if (!initialized) return;
-    b3BodyId body = CreateDynamicCube(x + 0.5f, y + 0.5f, z + 0.5f);
+    FallingVoxel v{ x, y, z, blockId };
+    SpawnFallingCluster(std::vector<FallingVoxel>{ v });
+}
+
+void PhysicsWorld::SpawnFallingCluster(const std::vector<FallingVoxel>& voxels) {
+    if (!initialized || voxels.empty()) return;
+
+    // First voxel becomes the anchor body; every subsequent voxel is welded to it
+    // so the whole component moves and lands as a single rigid piece.
+    const FallingVoxel& anchor = voxels[0];
+    b3BodyId anchorBody = CreateDynamicCube(anchor.x + 0.5f, anchor.y + 0.5f, anchor.z + 0.5f);
+
     DynamicBlock db;
-    db.body = body;
-    db.blockId = blockId;
+    db.body = anchorBody;
+    db.blockId = anchor.blockId;
     dynamics.push_back(db);
+
+    for (size_t i = 1; i < voxels.size(); i++) {
+        const FallingVoxel& v = voxels[i];
+        b3BodyId body = CreateDynamicCube(v.x + 0.5f, v.y + 0.5f, v.z + 0.5f);
+
+        // Offset from the anchor center to this block's center, in whole blocks.
+        float dx = (float)(v.x - anchor.x);
+        float dy = (float)(v.y - anchor.y);
+        float dz = (float)(v.z - anchor.z);
+
+        b3WeldJointDef wd = b3DefaultWeldJointDef();
+        wd.base.bodyIdA = anchorBody;
+        wd.base.bodyIdB = body;
+        // Both bodies are rotation-locked and axis-aligned, so we can weld at the
+        // shared center between the two blocks (halfway along the offset) for a
+        // fully rigid connection regardless of how far apart they are.
+        wd.base.localFrameA = b3Transform_identity;
+        wd.base.localFrameA.p = b3Vec3{ dx * 0.5f, dy * 0.5f, dz * 0.5f };
+        wd.base.localFrameB = b3Transform_identity;
+        wd.base.localFrameB.p = b3Vec3{ -dx * 0.5f, -dy * 0.5f, -dz * 0.5f };
+        wd.base.constraintHertz = 240.0f;
+        b3CreateWeldJoint(worldId, &wd);
+
+        DynamicBlock d;
+        d.body = body;
+        d.blockId = v.blockId;
+        dynamics.push_back(d);
+    }
 }
 
 void PhysicsWorld::SpawnGluedBlock(int targetIndex, uint8_t blockId, int nx, int ny, int nz) {

@@ -523,6 +523,24 @@ void World::AfterBlockEdit(int x, int y, int z) {
         physics->SpawnFallingBlock(c.x, c.y, c.z, b);
     };
 
+    // Remove a solid voxel from the grid (marking chunks dirty) WITHOUT spawning
+    // a body, so a whole floating component can be collected first and spawned as
+    // one welded rigid cluster (falls/lands as a single piece, never shatters).
+    auto removeBlockNoSpawn = [&](const IVec3& c) {
+        int ccx = (int)floorf((float)c.x / CHUNK_X);
+        int ccz = (int)floorf((float)c.z / CHUNK_Z);
+        int lx = c.x - ccx * CHUNK_X;
+        int lz = c.z - ccz * CHUNK_Z;
+        Chunk* ch = GetOrCreateChunk(ccx, ccz);
+        ch->SetBlock(lx, c.y, lz, B_Air);
+        ch->dirty = true;
+        if (lx == 0) { Chunk* n = GetChunk(ccx - 1, ccz); if (n) n->dirty = true; }
+        if (lx == CHUNK_X - 1) { Chunk* n = GetChunk(ccx + 1, ccz); if (n) n->dirty = true; }
+        if (lz == 0) { Chunk* n = GetChunk(ccx, ccz - 1); if (n) n->dirty = true; }
+        if (lz == CHUNK_Z - 1) { Chunk* n = GetChunk(ccx, ccz + 1); if (n) n->dirty = true; }
+        touched.insert(Key(ccx, ccz));
+    };
+
     // Flood-fill the 6-connected solid component containing (sx,sy,sz).
     // Returns true as soon as it reaches bedrock (y==0), which means the
     // component is grounded (this keeps the search cheap for terrain). The
@@ -591,15 +609,23 @@ void World::AfterBlockEdit(int x, int y, int z) {
             if (grounded) {
                 visited.insert(PosKey(c.x, c.y, c.z));
             } else {
+                // The whole 6-connected component is floating. Remove every block
+                // from the grid, then spawn them as ONE welded rigid cluster so the
+                // structure falls and lands as a single piece instead of scattering
+                // into independent cubes (like a basketball that never atomizes).
+                std::vector<FallingVoxel> cluster;
+                cluster.reserve(component.size());
                 for (const IVec3& blk : component) {
                     visited.insert(PosKey(blk.x, blk.y, blk.z));
                     uint8_t bb = GetBlock(blk.x, blk.y, blk.z);
                     if (!IsSolidBlock(bb)) continue;
-                    removeBlock(blk, bb);
+                    removeBlockNoSpawn(blk);
+                    cluster.push_back({ blk.x, blk.y, blk.z, bb });
                     enqueue(blk.x, blk.y + 1, blk.z);
                     enqueue(blk.x + 1, blk.y, blk.z); enqueue(blk.x - 1, blk.y, blk.z);
                     enqueue(blk.x, blk.y, blk.z + 1); enqueue(blk.x, blk.y, blk.z - 1);
                 }
+                physics->SpawnFallingCluster(cluster);
             }
         }
     }

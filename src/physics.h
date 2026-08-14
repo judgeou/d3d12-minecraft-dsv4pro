@@ -27,6 +27,14 @@ struct DynamicBlock {
     uint8_t blockId = 0;
 };
 
+// One integer voxel plus its id, used to hand a whole floating component to the
+// physics layer so it can be spawned as one welded rigid cluster rather than a
+// pile of independent bodies (which would shatter on contact with the ground).
+struct FallingVoxel {
+    int x, y, z;
+    uint8_t blockId;
+};
+
 // CPU-side snapshot of a dynamic block, gathered once per frame for rendering.
 struct DynamicBlockRender {
     uint8_t blockId = 0;
@@ -67,6 +75,12 @@ public:
     // Turn one voxel into a permanent dynamic cube. The caller is responsible
     // for having removed the block from the voxel grid already.
     void SpawnFallingBlock(int x, int y, int z, uint8_t blockId);
+
+    // Spawn a whole floating component as ONE welded rigid cluster: the first
+    // voxel becomes the anchor body and every other voxel is weld-jointed to it,
+    // so the structure falls, lands, and rests as a single piece instead of
+    // shattering into independent cubes.
+    void SpawnFallingCluster(const std::vector<FallingVoxel>& voxels);
 
     // Spawn a dynamic cube glued (weld-jointed) to the face (nx,ny,nz) of the
     // dynamic block at `targetIndex`, placing it one block away on the air side.

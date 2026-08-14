@@ -149,6 +149,62 @@ void Renderer::Init() {
     psoUI = MakePso(rs, vsUI.Get(), psUI.Get(), uiLayout, 2,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, false);
 
+    // Fullscreen blit: samples the offscreen scene target (t0) with a linear
+    // clamp sampler (s0) and writes the back buffer. Uses its own root
+    // signature so the scene target can be sampled smoothly (the game root
+    // signature's sampler is nearest-point, which would look wrong when
+    // up/down-scaling).
+    {
+        D3D12_DESCRIPTOR_RANGE range = {};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        range.NumDescriptors = 1;
+        range.BaseShaderRegister = 0;
+        range.RegisterSpace = 0;
+        range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER params[1] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[0].DescriptorTable.NumDescriptorRanges = 1;
+        params[0].DescriptorTable.pDescriptorRanges = &range;
+
+        D3D12_STATIC_SAMPLER_DESC sampler = {};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MipLODBias = 0;
+        sampler.MaxAnisotropy = 1;
+        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+        sampler.MinLOD = 0;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        sampler.ShaderRegister = 0;
+        sampler.RegisterSpace = 0;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_ROOT_SIGNATURE_DESC rsd = {};
+        rsd.NumParameters = 1;
+        rsd.pParameters = params;
+        rsd.NumStaticSamplers = 1;
+        rsd.pStaticSamplers = &sampler;
+        rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;   // fullscreen triangle, no input layout
+
+        ComPtr<ID3DBlob> sig, err;
+        HRESULT hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
+        if (FAILED(hr)) {
+            if (err) LogError("Blit root signature failed:\n%.1500s", (const char*)err->GetBufferPointer());
+            ThrowIfFailed(hr, "Blit root signature");
+        }
+        CHECK_HR(g_gpu.device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
+            IID_PPV_ARGS(&blitRootSignature)));
+
+        ComPtr<ID3DBlob> vsBlit = CompileShader("VSMain_Blit", "vs_5_0");
+        ComPtr<ID3DBlob> psBlit = CompileShader("PSMain_Blit", "ps_5_0");
+        psoBlit = MakePso(blitRootSignature.Get(), vsBlit.Get(), psBlit.Get(), nullptr, 0,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS, false);
+    }
+
     // Highlight line cube (upload heap, static).
     {
         const float e = 0.004f;
@@ -211,17 +267,21 @@ void Renderer::CreateUiBuffers() {
 
 void Renderer::Render(World& world, const SceneState& sc, const HitResult& hit,
                       int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
-    auto* cmd = g_gpu.cmdList.Get();
-    int fi = g_gpu.frameIndex;
-    UINT w = g_gpu.width, h = g_gpu.height;
-
     stats = RenderStats{};
+    RenderScene(world, sc, hit);   // 3D scene -> offscreen target (render resolution)
+    BlitScene();                   // offscreen target -> back buffer (window resolution)
+    DrawUI(hotbarSlot, hotbar, hotbarCount);   // HUD -> back buffer (native resolution)
+}
 
-    // Transition back buffer to render target.
+void Renderer::RenderScene(World& world, const SceneState& sc, const HitResult& hit) {
+    auto* cmd = g_gpu.cmdList.Get();
+    UINT w = g_gpu.sceneWidth, h = g_gpu.sceneHeight;
+
+    // Offscreen scene target: SRV -> RTV.
     D3D12_RESOURCE_BARRIER b = {};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = g_gpu.rtv[fi].Get();
-    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    b.Transition.pResource = g_gpu.sceneTarget.Get();
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
     cmd->ResourceBarrier(1, &b);
 
@@ -250,9 +310,8 @@ void Renderer::Render(World& world, const SceneState& sc, const HitResult& hit,
     cmd->RSSetViewports(1, &vp);
     cmd->RSSetScissorRects(1, &sr);
 
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = g_gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    rtvH.ptr += (SIZE_T)fi * g_gpu.rtvDescSize;
-    D3D12_CPU_DESCRIPTOR_HANDLE dsvH = g_gpu.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = g_gpu.SceneRtvCpu();
+    D3D12_CPU_DESCRIPTOR_HANDLE dsvH = g_gpu.SceneDsvCpu();
     cmd->OMSetRenderTargets(1, &rtvH, FALSE, &dsvH);
 
     float clear[4] = { sc.fogColor.x, sc.fogColor.y, sc.fogColor.z, 1.0f };
@@ -311,8 +370,51 @@ void Renderer::Render(World& world, const SceneState& sc, const HitResult& hit,
         stats.highlightDrawCalls++;
         stats.totalDrawCalls++;
     }
+}
 
-    DrawUI(hotbarSlot, hotbar, hotbarCount);
+void Renderer::BlitScene() {
+    auto* cmd = g_gpu.cmdList.Get();
+    int fi = g_gpu.frameIndex;
+
+    // Scene target: RTV -> SRV (blit source).
+    {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = g_gpu.sceneTarget.Get();
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        cmd->ResourceBarrier(1, &b);
+    }
+
+    // Back buffer: PRESENT -> RTV (blit destination; also used by HUD + ImGui).
+    {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = g_gpu.rtv[fi].Get();
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        cmd->ResourceBarrier(1, &b);
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = g_gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    rtvH.ptr += (SIZE_T)fi * g_gpu.rtvDescSize;
+    D3D12_CPU_DESCRIPTOR_HANDLE dsvH = g_gpu.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    cmd->OMSetRenderTargets(1, &rtvH, FALSE, &dsvH);
+
+    UINT W = g_gpu.width, H = g_gpu.height;
+    D3D12_VIEWPORT vp = { 0, 0, (float)W, (float)H, 0.0f, 1.0f };
+    D3D12_RECT sr = { 0, 0, (LONG)W, (LONG)H };
+    cmd->RSSetViewports(1, &vp);
+    cmd->RSSetScissorRects(1, &sr);
+
+    cmd->SetPipelineState(psoBlit.Get());
+    cmd->SetGraphicsRootSignature(blitRootSignature.Get());
+    ID3D12DescriptorHeap* heaps[] = { g_gpu.sceneSrvHeap.Get() };
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetGraphicsRootDescriptorTable(0, g_gpu.SceneSrvGpu());
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd->DrawInstanced(3, 1, 0, 0);
+    stats.totalDrawCalls++;
 }
 
 void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
@@ -326,7 +428,13 @@ void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
     memset(uicb, 0, sizeof(FrameConstants));
     SetMatColMajor(uicb->viewProj, ortho);
 
+    // Re-establish the game render state (root signature, atlas heap/table),
+    // since the blit step switched to its own root signature + descriptor heap.
     cmd->SetPipelineState(psoUI.Get());
+    cmd->SetGraphicsRootSignature(g_gpu.rootSignature.Get());
+    ID3D12DescriptorHeap* heaps[] = { g_gpu.srvHeap.Get() };
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetGraphicsRootDescriptorTable(2, g_gpu.srvHeap->GetGPUDescriptorHandleForHeapStart());
     cmd->SetGraphicsRootConstantBufferView(0, g_gpu.UiProjGpu());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     D3D12_VERTEX_BUFFER_VIEW uiVBV = { uiVB[fi]->GetGPUVirtualAddress(), uiCapacity * sizeof(UIVertex), sizeof(UIVertex) };

@@ -57,6 +57,9 @@ public:
     void NewFrame(float frameTimeMs);
     // Build the performance panel (call between NewFrame() and Render()).
     void Draw(const DebugStats& stats);
+    // Build the game settings window (call between NewFrame() and Render()).
+    // renderScale is edited in place (0.25 .. 2.0 of the window resolution).
+    void DrawSettings(float& renderScale);
     // End the ImGui frame and render it on top of the scene.
     void Render();
 

@@ -63,6 +63,20 @@ public:
     ComPtr<ID3D12Resource> atlasTex;
     ComPtr<ID3D12RootSignature> rootSignature;
 
+    // Offscreen scene target, rendered at "render resolution" (renderScale *
+    // window size) and then blitted to the swap-chain back buffer. This lets the
+    // render resolution be higher (supersampling) or lower (downsampling) than
+    // the window, independent of the window size.
+    static constexpr float kMinRenderScale = 0.25f;
+    static constexpr float kMaxRenderScale = 2.0f;
+    ComPtr<ID3D12Resource> sceneTarget;      // RGBA8 color (RTV + SRV)
+    ComPtr<ID3D12Resource> sceneDepth;       // D32 depth
+    ComPtr<ID3D12DescriptorHeap> sceneRtvHeap;  // 1 RTV
+    ComPtr<ID3D12DescriptorHeap> sceneDsvHeap;  // 1 DSV
+    ComPtr<ID3D12DescriptorHeap> sceneSrvHeap;  // 1 SRV (shader-visible, blit source)
+    UINT sceneWidth = 0, sceneHeight = 0;
+    float renderScale = 1.0f;
+
     ComPtr<ID3D12Fence> fence;
     uint64_t fenceValues[kMaxFrameCount] = {};
     uint64_t fenceValue = 0;
@@ -92,6 +106,7 @@ public:
 
     bool Init(HWND hwnd, UINT w, UINT h, bool transparent);
     void SetOpacity(float opacity);   // 0.0 transparent .. 1.0 opaque (DirectComposition)
+    void SetRenderScale(float scale); // clamp + (re)create the offscreen scene target
     void Resize(UINT w, UINT h);
     void BeginFrame();
     void EndFrame();
@@ -114,8 +129,14 @@ public:
     // Read back the current back buffer into CPU memory (RGBA8).
     bool ReadBackBuffer(std::vector<uint8_t>& rgbaOut);
 
+    // Descriptor handles for the offscreen scene target.
+    D3D12_CPU_DESCRIPTOR_HANDLE SceneRtvCpu() const { return sceneRtvHeap->GetCPUDescriptorHandleForHeapStart(); }
+    D3D12_CPU_DESCRIPTOR_HANDLE SceneDsvCpu() const { return sceneDsvHeap->GetCPUDescriptorHandleForHeapStart(); }
+    D3D12_GPU_DESCRIPTOR_HANDLE SceneSrvGpu() const { return sceneSrvHeap->GetGPUDescriptorHandleForHeapStart(); }
+
 private:
     void CreateDepthBuffer();
+    void CreateSceneTarget();
     void WaitFence(uint64_t value);
     void RetireResource(ComPtr<ID3D12Resource>& res, uint64_t untilFence);
     void ReleaseRetiredResources();

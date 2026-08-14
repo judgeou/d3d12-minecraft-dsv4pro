@@ -224,6 +224,39 @@ void DebugUI::Draw(const DebugStats& s) {
     ImGui::End();
 }
 
+void DebugUI::DrawSettings(float& renderScale) {
+    if (!initialized) return;
+
+    ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("游戏设置 Settings", nullptr,
+                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
+
+    ImGui::Text("按 F1 关闭设置");
+    ImGui::Separator();
+
+    ImGui::TextColored(ImVec4(0.4f, 0.9f, 1.0f, 1.0f), "渲染分辨率 Render Resolution");
+
+    float scalePct = renderScale * 100.0f;
+    if (ImGui::SliderFloat("渲染缩放", &scalePct, 25.0f, 200.0f, "%.0f%%"))
+        renderScale = scalePct / 100.0f;
+
+    UINT w = g_gpu.width, h = g_gpu.height;
+    UINT rw = (UINT)std::max(1, (int)lroundf((float)w * renderScale));
+    UINT rh = (UINT)std::max(1, (int)lroundf((float)h * renderScale));
+    ImGui::Text("窗口分辨率: %u x %u", w, h);
+    ImGui::Text("渲染分辨率: %u x %u", rw, rh);
+
+    const char* mode = renderScale > 1.0001f ? "超采样 (高于窗口)"
+                     : (renderScale < 0.9999f ? "降采样 (低于窗口)" : "原生");
+    ImGui::Text("模式: %s", mode);
+
+    if (ImGui::Button("重置为 100%")) renderScale = 1.0f;
+
+    ImGui::Separator();
+    ImGui::TextWrapped("渲染分辨率独立于窗口分辨率：低于 100%% 可提升帧率，高于 100%% 进行超采样以提升画质。");
+    ImGui::End();
+}
+
 void DebugUI::Render() {
     if (!initialized) return;
     ImGui::Render();

@@ -34,7 +34,8 @@ public:
 
     RenderStats stats;
 
-    ComPtr<ID3D12PipelineState> psoOpaque, psoCutout, psoTranslucent, psoSky, psoHighlight, psoUI;
+    ComPtr<ID3D12PipelineState> psoOpaque, psoCutout, psoTranslucent, psoSky, psoHighlight, psoUI, psoBlit;
+    ComPtr<ID3D12RootSignature> blitRootSignature;
     ComPtr<ID3D12Resource> highlightVB;
     D3D12_VERTEX_BUFFER_VIEW highlightVBV{};
 
@@ -48,5 +49,7 @@ public:
 private:
     ComPtr<ID3DBlob> Compile(const char* entry, const char* target);
     void CreateUiBuffers();
+    void RenderScene(World& world, const SceneState& sc, const HitResult& hit);
+    void BlitScene();
     void DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount);
 };

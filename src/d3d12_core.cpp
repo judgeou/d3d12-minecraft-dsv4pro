@@ -163,6 +163,21 @@ bool GpuContext::Init(HWND hwnd_, UINT w, UINT h, bool transparent) {
 
     CreateDepthBuffer();
 
+    // Descriptor heaps for the offscreen scene target (render resolution).
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC h = {};
+        h.NumDescriptors = 1;
+        h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        CHECK_HR(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&sceneRtvHeap)));
+        h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+        CHECK_HR(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&sceneDsvHeap)));
+        h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        CHECK_HR(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&sceneSrvHeap)));
+    }
+    CreateSceneTarget();
+
     CHECK_HR(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
     fenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
 
@@ -267,6 +282,78 @@ void GpuContext::CreateDepthBuffer() {
     device->CreateDepthStencilView(depthBuffer.Get(), nullptr, dsvHeap->GetCPUDescriptorHandleForHeapStart());
 }
 
+void GpuContext::CreateSceneTarget() {
+    UINT nw = (UINT)std::max(1, (int)lroundf((float)width * renderScale));
+    UINT nh = (UINT)std::max(1, (int)lroundf((float)height * renderScale));
+    if (sceneTarget && sceneWidth == nw && sceneHeight == nh) return;
+
+    // A previous target may still be referenced by in-flight frames. (On the
+    // first creation the fence does not exist yet, so only wait when replacing.)
+    if (sceneTarget) WaitForGpuIdle();
+    sceneTarget.Reset();
+    sceneDepth.Reset();
+    sceneWidth = nw;
+    sceneHeight = nh;
+
+    // Color target: RGBA8, render target + shader resource (blit source).
+    {
+        D3D12_RESOURCE_DESC d = {};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Alignment = 0;
+        d.Width = sceneWidth;
+        d.Height = sceneHeight;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.SampleDesc.Quality = 0;
+        d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        // Created in SRV state so the first per-frame barrier (SRV -> RTV) is valid.
+        CHECK_HR(device->CreateCommittedResource(&DefaultHeap(), D3D12_HEAP_FLAG_NONE, &d,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&sceneTarget)));
+        device->CreateRenderTargetView(sceneTarget.Get(), nullptr, sceneRtvHeap->GetCPUDescriptorHandleForHeapStart());
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+        srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MostDetailedMip = 0;
+        srv.Texture2D.MipLevels = 1;
+        srv.Texture2D.PlaneSlice = 0;
+        srv.Texture2D.ResourceMinLODClamp = 0;
+        device->CreateShaderResourceView(sceneTarget.Get(), &srv, sceneSrvHeap->GetCPUDescriptorHandleForHeapStart());
+    }
+
+    // Depth target: D32.
+    {
+        D3D12_RESOURCE_DESC d = {};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Alignment = 0;
+        d.Width = sceneWidth;
+        d.Height = sceneHeight;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_D32_FLOAT;
+        d.SampleDesc.Count = 1;
+        d.SampleDesc.Quality = 0;
+        d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE cv = {};
+        cv.Format = DXGI_FORMAT_D32_FLOAT;
+        cv.DepthStencil.Depth = 1.0f;
+        cv.DepthStencil.Stencil = 0;
+        CHECK_HR(device->CreateCommittedResource(&DefaultHeap(), D3D12_HEAP_FLAG_NONE, &d,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&sceneDepth)));
+        device->CreateDepthStencilView(sceneDepth.Get(), nullptr, sceneDsvHeap->GetCPUDescriptorHandleForHeapStart());
+    }
+}
+
+void GpuContext::SetRenderScale(float scale) {
+    renderScale = Clamp(scale, kMinRenderScale, kMaxRenderScale);
+    CreateSceneTarget();
+}
+
 void GpuContext::SetOpacity(float opacity) {
     if (dcompVisual) {
         dcompVisual->SetOpacity(opacity);
@@ -288,6 +375,7 @@ void GpuContext::Resize(UINT w, UINT h) {
         rtvHandle.ptr += rtvDescSize;
     }
     CreateDepthBuffer();
+    CreateSceneTarget();
 }
 
 void GpuContext::WaitFence(uint64_t value) {

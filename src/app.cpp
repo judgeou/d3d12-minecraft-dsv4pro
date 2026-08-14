@@ -6,12 +6,17 @@ static App* s_app = nullptr;
 
 bool App::Init(HINSTANCE hInst, int nCmdShow, int width_, int height_,
                bool screenshotMode_, const char* screenshotPath_, uint32_t seed,
-               float opacity) {
+               float opacity, float renderScale_) {
     width = width_;
     height = height_;
     screenshotMode = screenshotMode_;
     if (screenshotPath_) screenshotPath = screenshotPath_;
     s_app = this;
+
+    // Apply the initial render scale before the GPU context (and its offscreen
+    // scene target) is created, so it is used for the very first frame.
+    renderScale = Clamp(renderScale_, GpuContext::kMinRenderScale, GpuContext::kMaxRenderScale);
+    g_gpu.renderScale = renderScale;
 
     // Only opt into DirectComposition when actual transparency is requested;
     // otherwise keep the original opaque HWND (DirectFlip) path untouched.
@@ -122,14 +127,25 @@ void App::CenterCursor() {
         SetCursorPos(c.x, c.y);
 }
 
-// ESC: toggle the performance panel. While it is open the cursor is released so
-// the user can inspect the panel; closing it re-captures the mouse and resumes.
+// ESC: toggle the performance panel. F1: toggle the game settings window.
+// While any UI window is open the cursor is released; closing the last one
+// re-captures the mouse and resumes gameplay.
 void App::TogglePerfPanel() {
     showPerfPanel = !showPerfPanel;
-    if (showPerfPanel) {
+    UpdateMouseCapture();
+    if (showPerfPanel) CenterCursor();   // cursor reappears at the window center
+}
+
+void App::ToggleSettings() {
+    showSettings = !showSettings;
+    UpdateMouseCapture();
+    if (showSettings) CenterCursor();
+}
+
+void App::UpdateMouseCapture() {
+    if (showPerfPanel || showSettings) {
         mouseWanted = false;
         ReleaseMouse();
-        CenterCursor();   // cursor reappears at the window center
     } else {
         mouseWanted = true;
         CaptureMouse();
@@ -144,7 +160,9 @@ void App::Shutdown() {
 
 void App::BuildScene(SceneState& sc) {
     mat4 view = player.ViewMatrix();
-    float aspect = (float)width / (float)height;
+    // The scene is rendered into the offscreen target, so the projection aspect
+    // must follow the render resolution (which preserves the window aspect).
+    float aspect = (float)g_gpu.sceneWidth / (float)g_gpu.sceneHeight;
     mat4 proj = PerspectiveFovLH(70.0f * (float)M_PI / 180.0f, aspect, 0.1f, 2000.0f);
     sc.viewProj = MatMul(proj, view);
     sc.invViewProj = MatInverse(sc.viewProj);
@@ -157,9 +175,9 @@ void App::BuildScene(SceneState& sc) {
 void App::HandleInput() {
     input = InputState();
 
-    // While the perf panel is open the cursor is free and the game ignores input
-    // (the world keeps streaming, so the panel reads live values).
-    if (showPerfPanel) {
+    // While a UI window (perf panel / settings) is open the cursor is free and
+    // the game ignores input (the world keeps streaming, so panels read live values).
+    if (showPerfPanel || showSettings) {
         auto keyDown = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
         mouseDX = 0; mouseDY = 0;
         wheelDelta = 0;
@@ -231,6 +249,18 @@ void App::Tick() {
     int pcx = (int)floorf(player.pos.x / CHUNK_X);
     int pcz = (int)floorf(player.pos.z / CHUNK_Z);
 
+    // Apply any pending render-resolution change (edited in the F1 settings
+    // window) before the command list is opened, so the offscreen target can be
+    // safely (re)created while no GPU work is in flight.
+    {
+        float s = Clamp(renderScale, GpuContext::kMinRenderScale, GpuContext::kMaxRenderScale);
+        renderScale = s;
+        UINT rw = (UINT)std::max(1, (int)lroundf((float)width * s));
+        UINT rh = (UINT)std::max(1, (int)lroundf((float)height * s));
+        if (rw != g_gpu.sceneWidth || rh != g_gpu.sceneHeight)
+            g_gpu.SetRenderScale(s);
+    }
+
     g_gpu.BeginFrame();
     world.Update(pcx, pcz);
 
@@ -272,6 +302,7 @@ void App::Tick() {
     GatherStats(stats, dt * 1000.0f);
     debugUI.NewFrame(dt * 1000.0f);
     if (showPerfPanel) debugUI.Draw(stats);
+    if (showSettings) debugUI.DrawSettings(renderScale);
     debugUI.Render();
 
     g_gpu.EndFrame();
@@ -436,6 +467,8 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         // Only act on the initial press (ignore key auto-repeat, bit 30).
         if (wParam == VK_ESCAPE && s_app && !(lParam & 0x40000000))
             s_app->TogglePerfPanel();
+        else if (wParam == VK_F1 && s_app && !(lParam & 0x40000000))
+            s_app->ToggleSettings();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);

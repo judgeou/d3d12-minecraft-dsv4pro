@@ -150,4 +150,26 @@ float4 PSMain_UI(UIOut i) : SV_TARGET {
     }
     return tint;
 }
+
+// ---------------- Fullscreen blit (render resolution -> window) ----------------
+// Reuses the t0 texture + s0 sampler globals; bound with a dedicated root
+// signature whose s0 is a linear clamp sampler (smooth up/down scaling).
+struct BlitOut {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+BlitOut VSMain_Blit(uint vid : SV_VERTEXID) {
+    BlitOut o;
+    float2 q = float2((vid << 1) & 2, vid & 2);   // (0,0),(2,0),(0,2)
+    o.pos = float4(q.x * 2.0 - 1.0, 1.0 - q.y * 2.0, 0.0, 1.0);
+    // The oversized triangle spans NDC x in [-1,3] and y in [1,-3], so a UV in
+    // [0,2] makes the visible screen (NDC [-1,1]) sample exactly [0,1].
+    o.uv = q;                                     // (0,0),(2,0),(0,2) -> visible 0..1
+    return o;
+}
+
+float4 PSMain_Blit(BlitOut i) : SV_TARGET {
+    return tex.Sample(samp, i.uv);
+}
 )";

@@ -10,7 +10,7 @@ class App {
 public:
     bool Init(HINSTANCE hInst, int nCmdShow, int width, int height,
               bool screenshotMode, const char* screenshotPath, uint32_t seed,
-              float opacity);
+              float opacity, float renderScale);
     int Run();
     void Shutdown();
 
@@ -29,6 +29,8 @@ private:
     void ReclipCursor();
     void CenterCursor();
     void TogglePerfPanel();
+    void ToggleSettings();
+    void UpdateMouseCapture();
     void GatherStats(DebugStats& s, float dtMs);
 
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
@@ -54,8 +56,10 @@ private:
     bool prevL = false, prevR = false, prevF = false;
     bool running = true;
     bool mouseCaptured = false;
-    bool mouseWanted = true;   // false while the ESC perf panel is open
+    bool mouseWanted = true;   // false while a UI window (ESC/F1) is open
     bool showPerfPanel = false;
+    bool showSettings = false;
+    float renderScale = 1.0f;  // 0.25 .. 2.0 of the window resolution
 
     LARGE_INTEGER perfFreq{}, lastTime{};
 };

@@ -16,6 +16,7 @@ struct HitResult {
     bool hit = false;
     int x = 0, y = 0, z = 0;       // targeted block
     int nx = 0, ny = 0, nz = 0;    // face normal (points toward the air side)
+    float dist = 0.0f;             // distance along the ray to the hit face
 };
 
 class Player {

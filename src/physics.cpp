@@ -1,6 +1,8 @@
 #include "physics.h"
 #include "chunk.h"
 #include "block.h"
+#include <cmath>
+#include <cfloat>
 
 void PhysicsWorld::Init() {
     b3WorldDef def = b3DefaultWorldDef();
@@ -94,13 +96,11 @@ void PhysicsWorld::SyncChunk(Chunk& c) {
     colliders[key] = cc;
 }
 
-void PhysicsWorld::SpawnFallingBlock(int x, int y, int z, uint8_t blockId) {
-    if (!initialized) return;
-
+b3BodyId PhysicsWorld::CreateDynamicCube(float cx, float cy, float cz) {
     b3BodyDef bd = b3DefaultBodyDef();
     bd.type = b3_dynamicBody;
-    bd.position = b3Vec3{ x + 0.5f, y + 0.5f, z + 0.5f };
-    // Lock all rotation so the block falls axis-aligned (rendering relies on
+    bd.position = b3Vec3{ cx, cy, cz };
+    // Lock all rotation so the block stays axis-aligned (rendering relies on
     // translation-only motion).
     bd.motionLocks.angularX = true;
     bd.motionLocks.angularY = true;
@@ -112,11 +112,105 @@ void PhysicsWorld::SpawnFallingBlock(int x, int y, int z, uint8_t blockId) {
     sd.density = 1.0f;
     sd.baseMaterial.friction = 0.6f;
     b3CreateHullShape(body, &sd, &cube.base);
+    return body;
+}
+
+void PhysicsWorld::SpawnFallingBlock(int x, int y, int z, uint8_t blockId) {
+    if (!initialized) return;
+    b3BodyId body = CreateDynamicCube(x + 0.5f, y + 0.5f, z + 0.5f);
+    DynamicBlock db;
+    db.body = body;
+    db.blockId = blockId;
+    dynamics.push_back(db);
+}
+
+void PhysicsWorld::SpawnGluedBlock(int targetIndex, uint8_t blockId, int nx, int ny, int nz) {
+    if (!initialized) return;
+    if (targetIndex < 0 || targetIndex >= (int)dynamics.size()) return;
+    b3BodyId target = dynamics[targetIndex].body;
+    if (!b3Body_IsValid(target)) return;
+
+    float nfx = (float)nx, nfy = (float)ny, nfz = (float)nz;
+    b3Vec3 tc = b3Body_GetPosition(target);
+    b3Vec3 nc = b3Vec3{ tc.x + nfx, tc.y + nfy, tc.z + nfz };
+
+    b3BodyId body = CreateDynamicCube(nc.x, nc.y, nc.z);
+
+    // Weld the new block to the target so they move together as one rigid unit.
+    // Both bodies are rotation-locked and axis-aligned, so a single weld joint
+    // at the shared face center fully glues them.
+    b3WeldJointDef wd = b3DefaultWeldJointDef();
+    wd.base.bodyIdA = target;
+    wd.base.bodyIdB = body;
+    wd.base.localFrameA = b3Transform_identity;
+    wd.base.localFrameA.p = b3Vec3{ nfx * 0.5f, nfy * 0.5f, nfz * 0.5f };
+    wd.base.localFrameB = b3Transform_identity;
+    wd.base.localFrameB.p = b3Vec3{ -nfx * 0.5f, -nfy * 0.5f, -nfz * 0.5f };
+    wd.base.constraintHertz = 240.0f;   // stiffer weld (solver clamps to Nyquist)
+    b3CreateWeldJoint(worldId, &wd);
 
     DynamicBlock db;
     db.body = body;
     db.blockId = blockId;
     dynamics.push_back(db);
+}
+
+DynamicBlockHit PhysicsWorld::RaycastDynamic(const b3Vec3& origin, const b3Vec3& dir, float maxDist) const {
+    DynamicBlockHit best;
+    best.dist = maxDist;
+    const float half = 0.5f;
+    const float o[3] = { origin.x, origin.y, origin.z };
+    const float d[3] = { dir.x, dir.y, dir.z };
+
+    for (int i = 0; i < (int)dynamics.size(); i++) {
+        b3Vec3 center = b3Body_GetPosition(dynamics[i].body);
+        const float c[3] = { center.x, center.y, center.z };
+
+        float tmin = -FLT_MAX, tmax = FLT_MAX;
+        int entryAxis = -1, exitAxis = -1;
+        bool miss = false;
+        for (int a = 0; a < 3; a++) {
+            if (fabsf(d[a]) < 1e-8f) {
+                if (o[a] < c[a] - half || o[a] > c[a] + half) { miss = true; break; }
+            } else {
+                float inv = 1.0f / d[a];
+                float t1 = (c[a] - half - o[a]) * inv;
+                float t2 = (c[a] + half - o[a]) * inv;
+                if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+                if (t1 > tmin) { tmin = t1; entryAxis = a; }
+                if (t2 < tmax) { tmax = t2; exitAxis = a; }
+                if (tmin > tmax) { miss = true; break; }
+            }
+        }
+        if (miss) continue;
+
+        float t = tmin;
+        if (t < 0.0f) t = 0.0f;   // eye inside the block counts as a hit
+        if (t < best.dist) {
+            best.dist = t;
+            best.index = i;
+
+            // Face normal: the entry face (opposite the ray) for outside hits,
+            // or the exit face (along the ray) when the eye is inside the block.
+            int axis = (tmin >= 0.0f) ? entryAxis : exitAxis;
+            int sign = 0;
+            if (axis >= 0)
+                sign = (tmin >= 0.0f) ? (d[axis] > 0.0f ? -1 : 1)
+                                      : (d[axis] > 0.0f ? 1 : -1);
+            best.nx = best.ny = best.nz = 0;
+            if (axis == 0) best.nx = sign;
+            else if (axis == 1) best.ny = sign;
+            else if (axis == 2) best.nz = sign;
+        }
+    }
+    return best;
+}
+
+void PhysicsWorld::DestroyDynamic(int index) {
+    if (index < 0 || index >= (int)dynamics.size()) return;
+    if (b3Body_IsValid(dynamics[index].body)) b3DestroyBody(dynamics[index].body);
+    dynamics[index] = dynamics.back();
+    dynamics.pop_back();
 }
 
 void PhysicsWorld::GatherDynamicBlocks(std::vector<DynamicBlockRender>& out) const {

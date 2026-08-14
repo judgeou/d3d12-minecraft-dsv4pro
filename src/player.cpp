@@ -135,6 +135,7 @@ HitResult Player::Raycast(float maxDist) const {
             r.hit = true;
             r.x = x; r.y = y; r.z = z;
             r.nx = nx; r.ny = ny; r.nz = nz;
+            r.dist = t;
             return r;
         }
         if (tMaxX < tMaxY && tMaxX < tMaxZ) {

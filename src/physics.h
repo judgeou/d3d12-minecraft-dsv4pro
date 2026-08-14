@@ -22,6 +22,13 @@ struct DynamicBlockRender {
     float x = 0.0f, y = 0.0f, z = 0.0f;
 };
 
+// Result of a ray cast against the dynamic (falling) blocks.
+struct DynamicBlockHit {
+    int index = -1;            // index into Dynamics(), or -1 if none
+    float dist = 0.0f;         // hit distance along the (unit) ray
+    int nx = 0, ny = 0, nz = 0; // unit face normal (toward the air side)
+};
+
 // Thin C++ wrapper around a Box3D world.
 //
 // Conventions:
@@ -46,12 +53,27 @@ public:
     // for having removed the block from the voxel grid already.
     void SpawnFallingBlock(int x, int y, int z, uint8_t blockId);
 
+    // Spawn a dynamic cube glued (weld-jointed) to the face (nx,ny,nz) of the
+    // dynamic block at `targetIndex`, placing it one block away on the air side.
+    void SpawnGluedBlock(int targetIndex, uint8_t blockId, int nx, int ny, int nz);
+
     const std::vector<DynamicBlock>& Dynamics() const { return dynamics; }
     void GatherDynamicBlocks(std::vector<DynamicBlockRender>& out) const;
+
+    // Raycast against the dynamic (falling) blocks only. Returns the closest
+    // body hit within maxDist (index == -1 if none), including the hit face
+    // normal so the caller can place a glued block on the clicked face.
+    DynamicBlockHit RaycastDynamic(const b3Vec3& origin, const b3Vec3& dir, float maxDist) const;
+
+    // Destroy the dynamic block at index (removes its body and rendering entry).
+    void DestroyDynamic(int index);
 
     b3WorldId GetWorldId() const { return worldId; }
 
 private:
+    // Create a rotation-locked dynamic unit cube centered at (cx, cy, cz).
+    b3BodyId CreateDynamicCube(float cx, float cy, float cz);
+
     struct ChunkCollider {
         b3BodyId body = b3_nullBodyId;
         b3CompoundData* compound = nullptr;

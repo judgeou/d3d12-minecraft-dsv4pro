@@ -271,28 +271,46 @@ void App::Tick() {
 
     // Block interaction.
     HitResult hit = player.Raycast(6.0f);
-    if (input.breakL && hit.hit) {
-        int bx = hit.x, by = hit.y, bz = hit.z;
-        world.SetBlock(bx, by, bz, B_Air);
-        world.AfterBlockEdit(bx, by, bz);
-        hit = player.Raycast(6.0f);
-    }
-    if (input.placeR && hit.hit) {
-        int px = hit.x + hit.nx, py = hit.y + hit.ny, pz = hit.z + hit.nz;
-        uint8_t blk = hotbar[hotbarSlot];
-        // Don't place a solid block intersecting the player.
-        float3 pmin = { px - 0.001f, py - 0.001f, pz - 0.001f };
-        bool overlap = false;
-        {
-            float hw = player.width * 0.5f;
-            if ((float)px + 1.0f > player.pos.x - hw && (float)px < player.pos.x + hw &&
-                (float)py + 1.0f > player.pos.y && (float)py < player.pos.y + player.height &&
-                (float)pz + 1.0f > player.pos.z - hw && (float)pz < player.pos.z + hw)
-                overlap = true;
+    float3 eye = player.EyePos();
+    float3 dir = player.Forward();
+    DynamicBlockHit dynHit = physics.RaycastDynamic(
+        b3Vec3{ eye.x, eye.y, eye.z }, b3Vec3{ dir.x, dir.y, dir.z }, 6.0f);
+    bool dynCloser = dynHit.index >= 0 && (!hit.hit || dynHit.dist < hit.dist);
+    uint8_t blk = hotbar[hotbarSlot];
+
+    if (input.breakL) {
+        if (dynCloser) {
+            // A falling (rigid-body) block wins when it is closer than any
+            // voxel block; left-click removes it entirely.
+            physics.DestroyDynamic(dynHit.index);
+        } else if (hit.hit) {
+            int bx = hit.x, by = hit.y, bz = hit.z;
+            world.SetBlock(bx, by, bz, B_Air);
+            world.AfterBlockEdit(bx, by, bz);
+            hit = player.Raycast(6.0f);
         }
-        if (!overlap && world.GetBlock(px, py, pz) == B_Air) {
-            world.SetBlock(px, py, pz, blk);
-            world.AfterBlockEdit(px, py, pz);
+    }
+    if (input.placeR) {
+        if (dynCloser) {
+            // Right-click on a rigid-body block spawns a new rigid body glued
+            // (weld-jointed) to the clicked face, on the air side.
+            physics.SpawnGluedBlock(dynHit.index, blk, dynHit.nx, dynHit.ny, dynHit.nz);
+        } else if (hit.hit) {
+            int px = hit.x + hit.nx, py = hit.y + hit.ny, pz = hit.z + hit.nz;
+            // Don't place a solid block intersecting the player.
+            float3 pmin = { px - 0.001f, py - 0.001f, pz - 0.001f };
+            bool overlap = false;
+            {
+                float hw = player.width * 0.5f;
+                if ((float)px + 1.0f > player.pos.x - hw && (float)px < player.pos.x + hw &&
+                    (float)py + 1.0f > player.pos.y && (float)py < player.pos.y + player.height &&
+                    (float)pz + 1.0f > player.pos.z - hw && (float)pz < player.pos.z + hw)
+                    overlap = true;
+            }
+            if (!overlap && world.GetBlock(px, py, pz) == B_Air) {
+                world.SetBlock(px, py, pz, blk);
+                world.AfterBlockEdit(px, py, pz);
+            }
         }
     }
 

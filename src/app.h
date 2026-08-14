@@ -26,6 +26,8 @@ private:
     void CaptureMouse();
     void ReleaseMouse();
     void ReclipCursor();
+    void CenterCursor();
+    void ToggleMouseCapture();
 
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 
@@ -49,6 +51,7 @@ private:
     bool prevL = false, prevR = false, prevF = false;
     bool running = true;
     bool mouseCaptured = false;
+    bool mouseWanted = true;   // false after ESC releases the mouse
 
     LARGE_INTEGER perfFreq{}, lastTime{};
 };

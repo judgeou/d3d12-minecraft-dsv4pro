@@ -94,7 +94,7 @@ void App::ReclipCursor() {
 
 // Hide the cursor and confine it to the window's client area.
 void App::CaptureMouse() {
-    if (screenshotMode || mouseCaptured) return;
+    if (screenshotMode || mouseCaptured || !mouseWanted) return;
     mouseCaptured = true;
     ReclipCursor();
     ShowCursor(FALSE);
@@ -106,6 +106,27 @@ void App::ReleaseMouse() {
     mouseCaptured = false;
     ClipCursor(nullptr);
     ShowCursor(TRUE);
+}
+
+// Move the OS cursor to the center of the client area (screen coordinates).
+void App::CenterCursor() {
+    RECT cr;
+    if (!GetClientRect(hwnd, &cr)) return;
+    POINT c = { (cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2 };
+    if (ClientToScreen(hwnd, &c))
+        SetCursorPos(c.x, c.y);
+}
+
+// ESC: release the mouse instead of quitting; press ESC again to re-capture.
+void App::ToggleMouseCapture() {
+    if (mouseCaptured) {
+        mouseWanted = false;
+        ReleaseMouse();
+        CenterCursor();   // cursor reappears at the window center
+    } else {
+        mouseWanted = true;
+        CaptureMouse();
+    }
 }
 
 void App::Shutdown() {
@@ -135,8 +156,11 @@ void App::HandleInput() {
     input.ctrl = keyDown(VK_CONTROL);
     input.shift = keyDown(VK_SHIFT);
 
-    bool curL = keyDown(VK_LBUTTON);
-    bool curR = keyDown(VK_RBUTTON);
+    // While the mouse is released (ESC), ignore mouse look and clicks so the
+    // free cursor doesn't spin the camera or place/break blocks.
+    bool mouseActive = mouseCaptured;
+    bool curL = mouseActive && keyDown(VK_LBUTTON);
+    bool curR = mouseActive && keyDown(VK_RBUTTON);
     input.breakL = curL && !prevL;
     input.placeR = curR && !prevR;
     prevL = curL; prevR = curR;
@@ -145,8 +169,8 @@ void App::HandleInput() {
     input.flyToggle = curF && !prevF;
     prevF = curF;
 
-    input.mouseDX = mouseDX;
-    input.mouseDY = mouseDY;
+    input.mouseDX = mouseCaptured ? mouseDX : 0;
+    input.mouseDY = mouseCaptured ? mouseDY : 0;
     mouseDX = 0; mouseDY = 0;
 
     input.hotbarDelta = wheelDelta;
@@ -328,7 +352,9 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (s_app) s_app->OnWheel(GET_WHEEL_DELTA_WPARAM(wParam));
         return 0;
     case WM_KEYDOWN:
-        if (wParam == VK_ESCAPE) PostQuitMessage(0);
+        // Only act on the initial press (ignore key auto-repeat, bit 30).
+        if (wParam == VK_ESCAPE && s_app && !(lParam & 0x40000000))
+            s_app->ToggleMouseCapture();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);

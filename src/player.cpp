@@ -59,13 +59,24 @@ void Player::Update(float dt, const InputState& in) {
 
     // --- Box3D character mover (capsule) ---
     const float radius = width * 0.5f;
+
+    // Give the player a kinematic capsule so dynamic (falling) blocks collide
+    // with it. Created lazily on the first update.
+    phys->EnsurePlayerBody(radius, height, ToB3(pos));
+
     b3Capsule cap;
     cap.radius = radius;
     cap.center1 = b3Vec3{ pos.x, pos.y + radius, pos.z };
     cap.center2 = b3Vec3{ pos.x, pos.y + height - radius, pos.z };
 
+    // Keep the pre-clip horizontal velocity so the kinematic body can push a
+    // dynamic block even when the mover stops the player against it.
+    b3Vec3 pushVel = ToB3(vel);
+
     b3Vec3 translation = b3Vec3{ vel.x * dt, vel.y * dt, vel.z * dt };
     b3QueryFilter qf = b3DefaultQueryFilter();
+    qf.categoryBits = kCatPlayer;
+    qf.maskBits = kCatStatic | kCatDynamic;
 
     // 1. Swept cast: how far can the capsule actually travel?
     float fraction = b3World_CastMover(phys->GetWorldId(), b3Pos_zero, &cap, translation, qf, nullptr, nullptr);
@@ -73,13 +84,15 @@ void Player::Update(float dt, const InputState& in) {
     cap.center1.x += safeDelta.x; cap.center1.y += safeDelta.y; cap.center1.z += safeDelta.z;
     cap.center2.x += safeDelta.x; cap.center2.y += safeDelta.y; cap.center2.z += safeDelta.z;
 
-    // 2. Gather contact planes.
+    // 2. Gather contact planes (and the shape that produced each one, so we can
+    //    identify dynamic blocks the player is pushing against).
     struct PlaneCtx {
         b3CollisionPlane planes[16];
+        b3ShapeId shapes[16];
         int count = 0;
     };
     PlaneCtx ctx;
-    auto planeCallback = [](b3ShapeId, const b3PlaneResult* plane, int planeCount, void* context) -> bool {
+    auto planeCallback = [](b3ShapeId shapeId, const b3PlaneResult* plane, int planeCount, void* context) -> bool {
         PlaneCtx* c = (PlaneCtx*)context;
         for (int i = 0; i < planeCount && c->count < 16; i++) {
             b3CollisionPlane cp;
@@ -87,7 +100,9 @@ void Player::Update(float dt, const InputState& in) {
             cp.pushLimit = FLT_MAX;
             cp.push = 0.0f;
             cp.clipVelocity = true;
-            c->planes[c->count++] = cp;
+            c->shapes[c->count] = shapeId;
+            c->planes[c->count] = cp;
+            c->count++;
         }
         return c->count < 16;
     };
@@ -107,6 +122,43 @@ void Player::Update(float dt, const InputState& in) {
     }
     b3Vec3 clipped = b3ClipVector(ToB3(vel), ctx.planes, ctx.count);
     vel = FromB3(clipped);
+
+    // Push dynamic blocks the player is walking into. The kinematic capsule body
+    // stops falling blocks from passing through the player, but it does not exert
+    // a reaction force on dynamic bodies, so we drive that reaction explicitly:
+    // when the mover is pressed against the side of a falling block, give the
+    // block horizontal velocity in the direction the player is moving.
+    float pushX = pushVel.x, pushZ = pushVel.z;
+    float pushSpeed = sqrtf(pushX * pushX + pushZ * pushZ);
+    if (pushSpeed > 0.5f) {
+        float dirX = pushX / pushSpeed, dirZ = pushZ / pushSpeed;
+        const auto& dyns = phys->Dynamics();
+        for (int i = 0; i < ctx.count; i++) {
+            if (!b3Shape_IsValid(ctx.shapes[i])) continue;
+            b3BodyId b = b3Shape_GetBody(ctx.shapes[i]);
+            if (!b3Body_IsValid(b)) continue;
+            bool isDynBlock = false;
+            for (const auto& db : dyns) {
+                if (B3_ID_EQUALS(db.body, b)) { isDynBlock = true; break; }
+            }
+            if (!isDynBlock) continue;
+            const b3Vec3& n = ctx.planes[i].plane.normal;
+            float nhl = sqrtf(n.x * n.x + n.z * n.z);
+            if (nhl < 0.1f) continue;                 // top/bottom face -> standing on it
+            float nx = n.x / nhl, nz = n.z / nhl;
+            if (nx * dirX + nz * dirZ > -0.3f) continue; // not moving into this block
+            b3Vec3 bv = b3Body_GetLinearVelocity(b);
+            bv.x = dirX * pushSpeed;
+            bv.z = dirZ * pushSpeed;
+            b3Body_SetLinearVelocity(b, bv);
+            b3Body_SetAwake(b, true);
+        }
+    }
+
+    // Sync the kinematic body to the resolved pose. Vertical velocity follows the
+    // post-clip value (0 when grounded, so the body never presses down on a block
+    // it is standing on).
+    phys->UpdatePlayerBody(ToB3(pos), b3Vec3{ 0.0f, vel.y, 0.0f });
 }
 
 HitResult Player::Raycast(float maxDist) const {

@@ -1,6 +1,7 @@
 #include "physics.h"
 #include "chunk.h"
 #include "block.h"
+#include "world.h"
 #include <cmath>
 #include <cfloat>
 
@@ -20,11 +21,12 @@ void PhysicsWorld::Shutdown() {
     worldId = b3_nullWorldId;
     initialized = false;
     accumulator = 0.0f;
+    playerBody = b3_nullBodyId;
 
-    // Baked compounds are owned by us, not by the world (shapes only hold a
+    // Baked meshes are owned by us, not by the world (shapes only hold a
     // pointer), so free them after the world (and its shapes) is gone.
     for (auto& kv : colliders) {
-        if (kv.second.compound) b3DestroyCompound(kv.second.compound);
+        if (kv.second.mesh) b3DestroyMesh(kv.second.mesh);
     }
     colliders.clear();
     dynamics.clear();
@@ -47,52 +49,124 @@ void PhysicsWorld::SyncChunk(Chunk& c) {
     auto it = colliders.find(key);
     if (it != colliders.end()) {
         if (b3Body_IsValid(it->second.body)) b3DestroyBody(it->second.body);
-        if (it->second.compound) b3DestroyCompound(it->second.compound);
+        if (it->second.mesh) b3DestroyMesh(it->second.mesh);
         colliders.erase(it);
     }
 
-    // Collect one unit-cube hull instance per solid block. Every child shares
-    // the same unit-cube hull; only its local transform differs.
-    std::vector<b3CompoundHullDef> hulls;
-    b3BoxHull unitCube = b3MakeCubeHull(0.5f);
-    b3SurfaceMaterial mat = b3DefaultSurfaceMaterial();
-    mat.friction = 0.6f;
+    // Build a collision MESH from the visible solid faces (solid block adjacent
+    // to a non-solid neighbor). A mesh gives the static terrain a single, clean
+    // contact surface; the previous baked-compound (one unit-cube hull per voxel)
+    // produced degenerate multi-manifold contacts along shared voxel edges that
+    // froze a resting dynamic block (could not be pushed).
+    std::vector<b3Vec3> verts;
+    std::vector<int32_t> tris;
+
+    const int originX = c.cx * CHUNK_X;
+    const int originZ = c.cz * CHUNK_Z;
+
+    // 6 directions with axis + sign, matching the render mesher's face normals.
+    auto solidAt = [&](int x, int y, int z) -> bool {
+        if (!world) return false;
+        return IsSolidBlock(world->GetBlock(x, y, z));
+    };
 
     for (int ly = 0; ly < CHUNK_H; ly++) {
         for (int lz = 0; lz < CHUNK_Z; lz++) {
             for (int lx = 0; lx < CHUNK_X; lx++) {
                 if (!IsSolidBlock(c.GetBlock(lx, ly, lz))) continue;
+                int wx = originX + lx;
+                int wz = originZ + lz;
+                float x0 = (float)wx, y0 = (float)ly, z0 = (float)wz;
+                float x1 = x0 + 1.0f, y1 = y0 + 1.0f, z1 = z0 + 1.0f;
 
-                b3CompoundHullDef hd;
-                hd.hull = &unitCube.base;
-                hd.transform = b3Transform_identity;
-                hd.transform.p.x = c.cx * CHUNK_X + lx + 0.5f;
-                hd.transform.p.y = ly + 0.5f;
-                hd.transform.p.z = c.cz * CHUNK_Z + lz + 0.5f;
-                hd.material = mat;
-                hulls.push_back(hd);
+                // +Y (top)
+                if (!solidAt(wx, ly + 1, wz)) {
+                    int b = (int)verts.size();
+                    verts.push_back({ x0, y1, z0 });
+                    verts.push_back({ x1, y1, z0 });
+                    verts.push_back({ x1, y1, z1 });
+                    verts.push_back({ x0, y1, z1 });
+                    tris.insert(tris.end(), { b, b + 2, b + 1, b, b + 3, b + 2 });
+                }
+                // -Y (bottom) — only if exposed (rare, e.g. overhangs/caves)
+                if (!solidAt(wx, ly - 1, wz)) {
+                    int b = (int)verts.size();
+                    verts.push_back({ x0, y0, z0 });
+                    verts.push_back({ x1, y0, z0 });
+                    verts.push_back({ x1, y0, z1 });
+                    verts.push_back({ x0, y0, z1 });
+                    tris.insert(tris.end(), { b, b + 1, b + 2, b, b + 2, b + 3 });
+                }
+                // +X
+                if (!solidAt(wx + 1, ly, wz)) {
+                    int b = (int)verts.size();
+                    verts.push_back({ x1, y0, z0 });
+                    verts.push_back({ x1, y0, z1 });
+                    verts.push_back({ x1, y1, z1 });
+                    verts.push_back({ x1, y1, z0 });
+                    tris.insert(tris.end(), { b, b + 2, b + 1, b, b + 3, b + 2 });
+                }
+                // -X
+                if (!solidAt(wx - 1, ly, wz)) {
+                    int b = (int)verts.size();
+                    verts.push_back({ x0, y0, z0 });
+                    verts.push_back({ x0, y1, z0 });
+                    verts.push_back({ x0, y1, z1 });
+                    verts.push_back({ x0, y0, z1 });
+                    tris.insert(tris.end(), { b, b + 1, b + 2, b, b + 2, b + 3 });
+                }
+                // +Z
+                if (!solidAt(wx, ly, wz + 1)) {
+                    int b = (int)verts.size();
+                    verts.push_back({ x0, y0, z1 });
+                    verts.push_back({ x1, y0, z1 });
+                    verts.push_back({ x1, y1, z1 });
+                    verts.push_back({ x0, y1, z1 });
+                    tris.insert(tris.end(), { b, b + 1, b + 2, b, b + 2, b + 3 });
+                }
+                // -Z
+                if (!solidAt(wx, ly, wz - 1)) {
+                    int b = (int)verts.size();
+                    verts.push_back({ x0, y0, z0 });
+                    verts.push_back({ x1, y1, z0 });
+                    verts.push_back({ x1, y0, z0 });
+                    verts.push_back({ x0, y1, z0 });
+                    tris.insert(tris.end(), { b, b + 1, b + 2, b, b + 3, b + 1 });
+                }
             }
         }
     }
 
-    if (hulls.empty()) return;   // no solid blocks -> no collider needed
+    if (tris.empty()) return;   // no exposed solid faces -> no collider needed
 
-    b3CompoundDef cdef = { 0 };
-    cdef.hulls = hulls.data();
-    cdef.hullCount = (int)hulls.size();
-    b3CompoundData* compound = b3CreateCompound(&cdef);
-    if (!compound) return;
+    b3MeshDef mdef = { 0 };
+    mdef.vertices = verts.data();
+    mdef.vertexCount = (int)verts.size();
+    mdef.indices = tris.data();
+    mdef.triangleCount = (int)(tris.size() / 3);
+    mdef.materialIndices = nullptr;
+    mdef.weldVertices = true;
+    mdef.weldTolerance = 0.001f;
+    mdef.identifyEdges = true;
+    b3MeshData* mesh = b3CreateMesh(&mdef, nullptr, 0);
+    if (!mesh) return;
 
     b3BodyDef bd = b3DefaultBodyDef();
     bd.type = b3_staticBody;
     b3BodyId body = b3CreateBody(worldId, &bd);
 
     b3ShapeDef sd = b3DefaultShapeDef();
-    b3CreateBakedCompoundShape(body, &sd, compound);
+    // Static chunks collide with falling blocks (shape-vs-shape). The PLAYER bit
+    // in the mask only makes the chunk visible to the mover query (whose category
+    // is PLAYER); it does not enable shape-vs-shape collision with the player body
+    // because the player body's own mask excludes the STATIC bit.
+    sd.filter.categoryBits = kCatStatic;
+    sd.filter.maskBits = kCatDynamic | kCatPlayer;
+    b3CreateMeshShape(body, &sd, mesh, b3Vec3_one);
 
     ChunkCollider cc;
     cc.body = body;
-    cc.compound = compound;
+    cc.mesh = mesh;
     colliders[key] = cc;
 }
 
@@ -105,12 +179,18 @@ b3BodyId PhysicsWorld::CreateDynamicCube(float cx, float cy, float cz) {
     bd.motionLocks.angularX = true;
     bd.motionLocks.angularY = true;
     bd.motionLocks.angularZ = true;
+    // Keep blocks awake so they always respond to player pushes (a sleeping block
+    // would otherwise ignore SetLinearVelocity) and always collide with the player.
+    bd.enableSleep = false;
     b3BodyId body = b3CreateBody(worldId, &bd);
 
     b3BoxHull cube = b3MakeCubeHull(0.5f);
     b3ShapeDef sd = b3DefaultShapeDef();
     sd.density = 1.0f;
     sd.baseMaterial.friction = 0.6f;
+    // Falling blocks collide with static chunks, each other, and the player body.
+    sd.filter.categoryBits = kCatDynamic;
+    sd.filter.maskBits = kCatStatic | kCatDynamic | kCatPlayer;
     b3CreateHullShape(body, &sd, &cube.base);
     return body;
 }
@@ -225,4 +305,38 @@ void PhysicsWorld::GatherDynamicBlocks(std::vector<DynamicBlockRender>& out) con
         r.z = p.z;
         out.push_back(r);
     }
+}
+
+void PhysicsWorld::EnsurePlayerBody(float radius, float height, const b3Vec3& position) {
+    if (!initialized) return;
+    if (b3Body_IsValid(playerBody)) return;
+
+    b3BodyDef bd = b3DefaultBodyDef();
+    bd.type = b3_kinematicBody;
+    bd.position = b3Pos{ position.x, position.y, position.z };
+    bd.motionLocks.angularX = true;
+    bd.motionLocks.angularY = true;
+    bd.motionLocks.angularZ = true;
+    bd.enableSleep = false;              // always awake: the body is teleported each frame
+    bd.enableContactRecycling = false;   // avoid ghost collisions on the character
+    playerBody = b3CreateBody(worldId, &bd);
+
+    // Capsule matches the mover in Player::Update: bottom hemisphere at `radius`
+    // above the feet, top at (height - radius), radius = width / 2.
+    b3Capsule cap;
+    cap.radius = radius;
+    cap.center1 = b3Vec3{ 0.0f, radius, 0.0f };
+    cap.center2 = b3Vec3{ 0.0f, height - radius, 0.0f };
+
+    b3ShapeDef sd = b3DefaultShapeDef();
+    // Only collide with dynamic blocks; static collision is handled by the mover.
+    sd.filter.categoryBits = kCatPlayer;
+    sd.filter.maskBits = kCatDynamic;
+    b3CreateCapsuleShape(playerBody, &sd, &cap);
+}
+
+void PhysicsWorld::UpdatePlayerBody(const b3Vec3& position, const b3Vec3& velocity) {
+    if (!b3Body_IsValid(playerBody)) return;
+    b3Body_SetTransform(playerBody, b3Pos{ position.x, position.y, position.z }, b3Quat_identity);
+    b3Body_SetLinearVelocity(playerBody, velocity);
 }

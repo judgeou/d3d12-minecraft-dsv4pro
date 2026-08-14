@@ -68,6 +68,7 @@ bool App::Init(HINSTANCE hInst, int nCmdShow, int width_, int height_,
     player.world = &world;
     world.physics = &physics;
     physics.Init();
+    physics.SetWorld(&world);
     float sx, sy, sz;
     world.FindSpawn(sx, sy, sz);
     player.pos = { sx, sy, sz };
@@ -561,6 +562,88 @@ void App::RunSelfTest() {
     fprintf(stdout, "[selftest] after 240 steps: %d dynamic block(s)\n", (int)dyn.size());
     for (auto& d : dyn)
         fprintf(stdout, "[selftest]     block=%d pos=(%.2f,%.2f,%.2f)\n", d.blockId, d.x, d.y, d.z);
+
+    // 3. Player / rigid-body collision: a sand block dropped directly onto the
+    //    player's head must collide with the kinematic capsule and come to rest
+    //    on top of it (or beside it) instead of falling straight through.
+    {
+        float testX = (float)(fx + 8);
+        int gh = world.HeightAt((int)testX, (int)fz);
+        player.pos = { testX + 0.5f, (float)gh + 2.0f, (float)fz + 0.5f };
+        player.vel = { 0.0f, 0.0f, 0.0f };
+        for (int i = 0; i < 120; i++) { physics.Step(dt); player.Update(dt, noInput); }
+
+        float feetY = player.pos.y;
+        float headTop = feetY + player.height;
+        int bx = (int)floorf(player.pos.x);
+        int by = (int)floorf(headTop) + 2;
+        int bz = (int)floorf(player.pos.z);
+        world.SetBlock(bx, by, bz, B_Sand);
+        world.AfterBlockEdit(bx, by, bz);
+
+        float minBottom = 1e9f;
+        float finalX = 0.0f, finalY = 0.0f;
+        for (int i = 0; i < 300; i++) {
+            physics.Step(dt);
+            player.Update(dt, noInput);
+            physics.GatherDynamicBlocks(dyn);
+            for (auto& d : dyn) {
+                if (d.blockId == B_Sand && fabsf(d.x - (bx + 0.5f)) < 1.0f && fabsf(d.z - (bz + 0.5f)) < 1.0f) {
+                    if (d.y - 0.5f < minBottom) minBottom = d.y - 0.5f;
+                    finalX = d.x; finalY = d.y;
+                }
+            }
+        }
+
+        fprintf(stdout, "[selftest] head-drop: feet=%.2f head=%.2f sand-min-bottom=%.2f sand-final=(%.2f,%.2f)\n",
+                feetY, headTop, minBottom, finalX, finalY);
+        // The block collided (did not pass through) iff its bottom never dropped
+        // below the head by a significant margin. On collision it rests at ~head
+        // height; pass-through lands it on the ground at ~feet height.
+        bool passedThrough = minBottom < headTop - 0.5f;
+        fprintf(stdout, "[selftest] head-drop passed-through=%d\n", passedThrough ? 1 : 0);
+    }
+
+    // 4. Goal: the player pushes a settled dynamic block by walking into it.
+    {
+        int sx = 40;
+        int sz = (int)fz;
+        int gh = world.HeightAt(sx, sz);
+        world.SetBlock(sx, gh + 2, sz, B_Sand);
+        world.AfterBlockEdit(sx, gh + 2, sz);
+        for (int i = 0; i < 120; i++) { physics.Step(dt); player.Update(dt, noInput); }
+
+        // Find the settled sand block near its spawn column.
+        b3BodyId blk = b3_nullBodyId;
+        for (auto& d : physics.Dynamics()) {
+            if (d.blockId == B_Sand) {
+                b3Vec3 bp = b3Body_GetPosition(d.body);
+                if (fabsf(bp.x - (sx + 0.5f)) < 2.0f && fabsf(bp.z - (sz + 0.5f)) < 2.0f) blk = d.body;
+            }
+        }
+        if (b3Body_IsValid(blk)) {
+            // Park the block at a known spot, then stand to its -X side and walk +X.
+            b3Body_SetTransform(blk, b3Pos{ (float)sx + 0.5f, (float)gh + 2.0f, (float)sz + 0.5f }, b3Quat_identity);
+            b3Body_SetLinearVelocity(blk, b3Vec3_zero);
+            for (int i = 0; i < 60; i++) { physics.Step(dt); player.Update(dt, noInput); }
+            float startX = b3Body_GetPosition(blk).x;
+
+            player.pos = { (float)sx - 2.0f, (float)gh + 2.0f, (float)sz + 0.5f };
+            player.vel = { 0.0f, 0.0f, 0.0f };
+            player.yaw = (float)(M_PI / 2.0);
+            player.pitch = 0.0f;
+            player.flying = false;
+            for (int i = 0; i < 30; i++) { physics.Step(dt); player.Update(dt, noInput); }
+
+            InputState walk;
+            walk.w = true;
+            for (int i = 0; i < 180; i++) { physics.Step(dt); player.Update(dt, walk); }
+
+            float endX = b3Body_GetPosition(blk).x;
+            fprintf(stdout, "[selftest] walk-push: sand x %.2f -> %.2f (delta %.2f) player x=%.2f\n",
+                    startX, endX, endX - startX, player.pos.x);
+        }
+    }
 
     fprintf(stdout, "[selftest] done\n");
 }

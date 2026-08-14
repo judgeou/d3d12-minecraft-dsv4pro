@@ -7,6 +7,17 @@
 // Forward declarations (definitions live in chunk.h / world.h to avoid pulling
 // box3d's headers into those translation units).
 class Chunk;
+class World;
+
+// Collision category bits. Shape-vs-shape collision and shape-vs-query collision
+// both require a two-way match, so these bits let us route interactions precisely:
+//   - static voxel chunks  -> collide with dynamic blocks only (the mover query
+//     handles the player's static collision, not shape-vs-shape).
+//   - dynamic falling blocks -> collide with static, other blocks, and the player.
+//   - player kinematic capsule -> collides with dynamic blocks only.
+inline constexpr uint64_t kCatStatic  = 0x01;
+inline constexpr uint64_t kCatDynamic = 0x02;
+inline constexpr uint64_t kCatPlayer  = 0x04;
 
 // A rigid body that was spawned from a voxel that lost its support. It stays a
 // permanent dynamic body (it never re-bakes back into the voxel grid), carrying
@@ -46,7 +57,11 @@ public:
     void Shutdown();
     void Step(float dt);
 
-    // (Re)bake a chunk's solid voxels into a static baked-compound body.
+    // Provide access to the voxel world so SyncChunk can query neighbor blocks
+    // across chunk borders when building collision faces.
+    void SetWorld(World* w) { world = w; }
+
+    // (Re)bake a chunk's solid voxels into a static collision mesh.
     void SyncChunk(Chunk& c);
 
     // Turn one voxel into a permanent dynamic cube. The caller is responsible
@@ -70,18 +85,30 @@ public:
 
     b3WorldId GetWorldId() const { return worldId; }
 
+    // Player kinematic capsule body. This gives the player a physical presence in
+    // the world so falling (dynamic) blocks collide with it instead of passing
+    // through, and so the player can push them. The mover still handles all static
+    // collision; the kinematic body is filtered to collide with dynamic blocks only.
+    b3BodyId GetPlayerBody() const { return playerBody; }
+    void EnsurePlayerBody(float radius, float height, const b3Vec3& position);
+    void UpdatePlayerBody(const b3Vec3& position, const b3Vec3& velocity);
+
 private:
     // Create a rotation-locked dynamic unit cube centered at (cx, cy, cz).
     b3BodyId CreateDynamicCube(float cx, float cy, float cz);
 
     struct ChunkCollider {
         b3BodyId body = b3_nullBodyId;
-        b3CompoundData* compound = nullptr;
+        b3MeshData* mesh = nullptr;
     };
 
     b3WorldId worldId = b3_nullWorldId;
+    World* world = nullptr;
     bool initialized = false;
     float accumulator = 0.0f;
+
+    // Kinematic capsule representing the player (created lazily).
+    b3BodyId playerBody = b3_nullBodyId;
 
     // Static chunk colliders, keyed by the same key as World::Key(cx, cz).
     std::unordered_map<uint64_t, ChunkCollider> colliders;

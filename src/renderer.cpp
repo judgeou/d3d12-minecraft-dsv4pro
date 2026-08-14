@@ -352,27 +352,35 @@ void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
         stats.totalDrawCalls++;
     };
 
+    // Scale the UI relative to a 1080p reference so the crosshair and hotbar
+    // stay a comfortable size at higher resolutions instead of shrinking to a
+    // fixed pixel size.
+    float uiScale = Clamp(H / 1080.0f, 0.6f, 2.5f);
+
     // Crosshair.
     {
-        UINT h0 = used; pushQuad(W * 0.5f - 9.0f, H * 0.5f - 1.0f, 18.0f, 2.0f, 0, 0, 1, 1);
-        UINT h1 = used; pushQuad(W * 0.5f - 1.0f, H * 0.5f - 9.0f, 2.0f, 18.0f, 0, 0, 1, 1);
+        float cw = 18.0f * uiScale;   // arm length
+        float ct = 2.0f * uiScale;    // arm thickness
+        UINT h0 = used; pushQuad(W * 0.5f - cw * 0.5f, H * 0.5f - ct * 0.5f, cw, ct, 0, 0, 1, 1);
+        UINT h1 = used; pushQuad(W * 0.5f - ct * 0.5f, H * 0.5f - cw * 0.5f, ct, cw, 0, 0, 1, 1);
         drawQuad(h0, 1, 1, 1, 0.9f, false);
         drawQuad(h1, 1, 1, 1, 0.9f, false);
     }
 
     // Hotbar.
     if (hotbarCount > 0) {
-        const float S = 20.0f, G = 2.0f, P = 2.0f;
+        const float S = 68.0f * uiScale, G = 3.0f * uiScale, P = 3.0f * uiScale;
+        const float inset = 2.0f * uiScale;
         float totalW = hotbarCount * S + (hotbarCount - 1) * G + 2.0f * P;
         float x0 = (W - totalW) * 0.5f;
-        float y0 = H - S - 2.0f * P - 4.0f;
+        float y0 = H - S - 2.0f * P - 4.0f * uiScale;
 
         for (int i = 0; i < hotbarCount; i++) {
             float sx = x0 + P + i * (S + G);
             float sy = y0 + P;
 
             // Border (selected = white, else gray).
-            UINT border = used; pushQuad(sx - 1, sy - 1, S + 2, S + 2, 0, 0, 1, 1);
+            UINT border = used; pushQuad(sx - uiScale, sy - uiScale, S + 2.0f * uiScale, S + 2.0f * uiScale, 0, 0, 1, 1);
             drawQuad(border, i == hotbarSlot ? 1.0f : 0.45f, i == hotbarSlot ? 1.0f : 0.45f,
                      i == hotbarSlot ? 1.0f : 0.45f, i == hotbarSlot ? 1.0f : 0.7f, false);
 
@@ -388,7 +396,7 @@ void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
             if (blk == B_LogOak) tile = T_LogSide;
             float u0, v0, u1, v1;
             g_atlas.TileUV(tile, u0, v0, u1, v1);
-            UINT icon = used; pushQuad(sx + 2, sy + 2, S - 4, S - 4, u0, v0, u1, v1);
+            UINT icon = used; pushQuad(sx + inset, sy + inset, S - 2.0f * inset, S - 2.0f * inset, u0, v0, u1, v1);
             drawQuad(icon, 1, 1, 1, 1, true);
         }
     }

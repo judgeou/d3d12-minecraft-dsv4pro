@@ -25,6 +25,10 @@ void ComputeSky(float time, SceneState& s) {
     float3 dayAmb = { 0.42f, 0.47f, 0.58f };
     float3 nightAmb = { 0.07f, 0.08f, 0.13f };
     s.ambient = Lerp(nightAmb, dayAmb, day);
+
+    // At night the player themselves become a light source (warm glow).
+    s.playerLightColor = { 1.0f, 0.72f, 0.45f };
+    s.playerLightRadius = 12.0f;
 }
 
 namespace {
@@ -298,6 +302,8 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const HitResult& 
     fc->fogColor[0] = sc.fogColor.x; fc->fogColor[1] = sc.fogColor.y; fc->fogColor[2] = sc.fogColor.z; fc->fogColor[3] = 1.0f;
     fc->misc[0] = sc.fogStart; fc->misc[1] = sc.fogEnd; fc->misc[2] = sc.time; fc->misc[3] = sc.sunIntensity;
     fc->ambient[0] = sc.ambient.x; fc->ambient[1] = sc.ambient.y; fc->ambient[2] = sc.ambient.z; fc->ambient[3] = 1.0f;
+    fc->playerLight[0] = sc.playerLightColor.x; fc->playerLight[1] = sc.playerLightColor.y;
+    fc->playerLight[2] = sc.playerLightColor.z; fc->playerLight[3] = sc.playerLightRadius;
 
     cmd->SetGraphicsRootSignature(g_gpu.rootSignature.Get());
     ID3D12DescriptorHeap* heaps[] = { g_gpu.srvHeap.Get() };

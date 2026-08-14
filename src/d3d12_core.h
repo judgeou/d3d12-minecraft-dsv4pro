@@ -2,7 +2,8 @@
 #include "common.h"
 #include "math3d.h"
 
-// Matches the HLSL cbuffer Frame (register b0). 256 bytes.
+// Matches the HLSL cbuffer Frame (register b0). 272 bytes of data, padded to
+// 512 by alignas(256) to match the HLSL cbuffer's 256-byte alignment.
 struct alignas(256) FrameConstants {
     float viewProj[16];     // column-major
     float invViewProj[16];
@@ -14,6 +15,7 @@ struct alignas(256) FrameConstants {
     float fogColor[4];
     float misc[4];          // x=fogStart y=fogEnd z=time w=sunIntensity
     float ambient[4];
+    float playerLight[4];   // xyz = player light color, w = radius
 };
 
 // Matches the HLSL cbuffer Draw (register b1). 32 bytes.
@@ -88,11 +90,11 @@ public:
     int frameIndex = 0;
 
     // Constant buffer (upload) persistent mapping.
-    // Per frame slot: [0..256) frame CB (perspective), [256..512) UI projection CB.
+    // Per frame slot: [0..512) frame CB (perspective), [512..1024) UI projection CB.
     // Per-draw tint/flags are bound as root 32-bit constants (no aliasing).
     ComPtr<ID3D12Resource> cbUpload;
     uint8_t* cbData = nullptr;
-    static const size_t kCbSlot = 512;
+    static const size_t kCbSlot = 1024;
     D3D12_GPU_VIRTUAL_ADDRESS cbGpuBase = 0;
 
     // Pending upload resources kept alive until their frame fence completes.
@@ -122,9 +124,9 @@ public:
                     const void* idata, UINT icount, GpuMesh& out);
 
     D3D12_GPU_VIRTUAL_ADDRESS FrameCbGpu() const { return cbGpuBase + (size_t)frameIndex * kCbSlot; }
-    D3D12_GPU_VIRTUAL_ADDRESS UiProjGpu() const { return cbGpuBase + (size_t)frameIndex * kCbSlot + 256; }
+    D3D12_GPU_VIRTUAL_ADDRESS UiProjGpu() const { return cbGpuBase + (size_t)frameIndex * kCbSlot + 512; }
     FrameConstants* FrameCb() { return (FrameConstants*)(cbData + (size_t)frameIndex * kCbSlot); }
-    FrameConstants* UiProjCb() { return (FrameConstants*)(cbData + (size_t)frameIndex * kCbSlot + 256); }
+    FrameConstants* UiProjCb() { return (FrameConstants*)(cbData + (size_t)frameIndex * kCbSlot + 512); }
 
     // Read back the current back buffer into CPU memory (RGBA8).
     bool ReadBackBuffer(std::vector<uint8_t>& rgbaOut);

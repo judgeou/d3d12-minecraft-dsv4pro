@@ -14,6 +14,8 @@ struct SceneState {
     float3 skyZenith, skyHorizon, fogColor, ambient;
     float fogStart, fogEnd;
     float time;
+    float3 playerLightColor;   // player "glow" light color (warm, night)
+    float playerLightRadius;   // how far the player light reaches (blocks)
 };
 
 // Compute sky/sun/fog colors from the time of day (0..1).

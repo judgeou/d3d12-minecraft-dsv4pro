@@ -13,6 +13,7 @@ cbuffer Frame : register(b0) {
     float4 fogColor;    // rgb
     float4 misc;        // x=fogStart, y=fogEnd, z=time, w=sunIntensity
     float4 ambient;     // rgb ambient floor
+    float4 playerLight; // xyz = player light color, w = radius
 };
 
 cbuffer Draw : register(b1) {
@@ -22,6 +23,17 @@ cbuffer Draw : register(b1) {
 
 Texture2D tex : register(t0);
 SamplerState samp : register(s0);
+
+// The player becomes a point light at night: a warm glow that fades in as the
+// sun sets and falls off smoothly out to playerLight.w (radius in blocks).
+float3 PlayerLight(float3 worldPos) {
+    float night = saturate(1.0 - misc.w);          // 0 in full day, 1 at night
+    float3 delta = worldPos - cameraPos.xyz;
+    float d = length(delta);
+    float atten = saturate(1.0 - d / max(1e-4, playerLight.w));
+    atten *= atten;                                 // smooth quadratic falloff
+    return playerLight.rgb * (atten * night);
+}
 
 // ---------------- World (opaque / cutout) ----------------
 struct VSIn {
@@ -49,7 +61,7 @@ float4 PSMain_World(PSIn i) : SV_TARGET {
     float4 c = tex.Sample(samp, i.uv);
     float dist = distance(i.worldPos, cameraPos.xyz);
     float fog = saturate((dist - misc.x) / max(1e-4, (misc.y - misc.x)));
-    float3 light = ambient.rgb + sunColor.rgb * misc.w;
+    float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
     float3 lit = c.rgb * i.bright * light;
     float3 col = lerp(lit, fogColor.rgb, fog);
     return float4(col, 1.0);
@@ -61,7 +73,7 @@ float4 PSMain_Cutout(PSIn i) : SV_TARGET {
     if (c.a < 0.5) discard;
     float dist = distance(i.worldPos, cameraPos.xyz);
     float fog = saturate((dist - misc.x) / max(1e-4, (misc.y - misc.x)));
-    float3 light = ambient.rgb + sunColor.rgb * misc.w;
+    float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
     float3 lit = c.rgb * i.bright * light;
     float3 col = lerp(lit, fogColor.rgb, fog);
     return float4(col, 1.0);
@@ -72,7 +84,7 @@ float4 PSMain_Water(PSIn i) : SV_TARGET {
     float4 c = tex.Sample(samp, i.uv);
     float dist = distance(i.worldPos, cameraPos.xyz);
     float fog = saturate((dist - misc.x) / max(1e-4, (misc.y - misc.x)));
-    float3 light = ambient.rgb + sunColor.rgb * misc.w;
+    float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
     float3 lit = c.rgb * i.bright * light;
     float3 col = lerp(lit, fogColor.rgb, fog);
     return float4(col, c.a / 255.0);

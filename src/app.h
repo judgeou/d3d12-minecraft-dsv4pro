@@ -23,6 +23,9 @@ private:
     void HandleInput();
     void Tick();
     void RunScreenshot();
+    void CaptureMouse();
+    void ReleaseMouse();
+    void ReclipCursor();
 
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 
@@ -45,6 +48,7 @@ private:
     int wheelDelta = 0;
     bool prevL = false, prevR = false, prevF = false;
     bool running = true;
+    bool mouseCaptured = false;
 
     LARGE_INTEGER perfFreq{}, lastTime{};
 };

@@ -67,23 +67,49 @@ bool App::Init(HINSTANCE hInst, int nCmdShow, int width_, int height_,
         RAWINPUTDEVICE rid = {};
         rid.usUsagePage = 0x01;
         rid.usUsage = 0x02; // mouse
-        rid.dwFlags = RIDEV_INPUTSINK;
+        // Deliver raw input only while this window has focus (no RIDEV_INPUTSINK),
+        // so the game stops reading the mouse once focus leaves the window.
+        rid.dwFlags = 0;
         rid.hwndTarget = hwnd;
         RegisterRawInputDevices(&rid, 1, sizeof(rid));
 
-        ShowCursor(FALSE);
-        RECT cr;
-        GetClientRect(hwnd, &cr);
-        POINT tl = { cr.left, cr.top }, br = { cr.right, cr.bottom };
-        ClientToScreen(hwnd, &tl);
-        ClientToScreen(hwnd, &br);
-        ClipCursor(&RECT{ tl.x, tl.y, br.x, br.y });
+        // Hide the cursor and confine it to the client area for as long as the
+        // window is active. Focus/activation events keep this in sync (see WndProc).
+        CaptureMouse();
     }
 
     return true;
 }
 
+// Re-apply the cursor clip to the current client area (in screen coordinates).
+void App::ReclipCursor() {
+    RECT cr;
+    if (!GetClientRect(hwnd, &cr)) return;
+    POINT tl = { cr.left, cr.top };
+    POINT br = { cr.right, cr.bottom };
+    if (!ClientToScreen(hwnd, &tl) || !ClientToScreen(hwnd, &br)) return;
+    RECT r = { tl.x, tl.y, br.x, br.y };
+    ClipCursor(&r);
+}
+
+// Hide the cursor and confine it to the window's client area.
+void App::CaptureMouse() {
+    if (screenshotMode || mouseCaptured) return;
+    mouseCaptured = true;
+    ReclipCursor();
+    ShowCursor(FALSE);
+}
+
+// Free the cursor and show it again (so the user can interact with other apps).
+void App::ReleaseMouse() {
+    if (!mouseCaptured) return;
+    mouseCaptured = false;
+    ClipCursor(nullptr);
+    ShowCursor(TRUE);
+}
+
 void App::Shutdown() {
+    ReleaseMouse();
     if (g_gpu.device) g_gpu.WaitForGpuIdle();
 }
 
@@ -133,6 +159,10 @@ void App::HandleInput() {
 }
 
 void App::Tick() {
+    // Defensive: keep the cursor confined even if the clip was dropped without a
+    // focus/activation message (e.g. another program called ClipCursor).
+    if (mouseCaptured) ReclipCursor();
+
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     float dt = (float)(now.QuadPart - lastTime.QuadPart) / (float)perfFreq.QuadPart;
@@ -258,12 +288,28 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
+    case WM_ACTIVATE:
+        if (s_app) {
+            if (LOWORD(wParam) != WA_INACTIVE) s_app->CaptureMouse();
+            else s_app->ReleaseMouse();
+        }
+        return 0;
+    case WM_SETFOCUS:
+        if (s_app) s_app->CaptureMouse();
+        return 0;
+    case WM_KILLFOCUS:
+        if (s_app) s_app->ReleaseMouse();
+        return 0;
+    case WM_MOVE:
+        if (s_app && s_app->mouseCaptured) s_app->ReclipCursor();
+        return 0;
     case WM_SIZE:
         if (s_app && g_gpu.device && wParam != SIZE_MINIMIZED) {
             g_gpu.Resize(LOWORD(lParam), HIWORD(lParam));
             s_app->width = LOWORD(lParam);
             s_app->height = HIWORD(lParam);
         }
+        if (s_app && s_app->mouseCaptured) s_app->ReclipCursor();
         return 0;
     case WM_INPUT: {
         UINT size = 0;

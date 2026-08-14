@@ -4,7 +4,7 @@
 int main() {
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     int nCmdShow = SW_SHOW;
-    int width = 1280 / 2, height = 720 / 2;
+    int width = 1280, height = 720;
     uint32_t seed = 1337;
     bool screenshot = false;
     const char* shotPath = nullptr;

@@ -111,6 +111,17 @@ public:
 private:
     void CreateDepthBuffer();
     void WaitFence(uint64_t value);
+    void RetireResource(ComPtr<ID3D12Resource>& res, uint64_t untilFence);
+    void ReleaseRetiredResources();
+
+    // Default-heap buffers retired by a mesh rebuild. They stay alive until the
+    // GPU has finished reading them so we never free a buffer that an in-flight
+    // frame is still drawing (that was causing DXGI_ERROR_DEVICE_REMOVED).
+    struct RetiredResource {
+        ComPtr<ID3D12Resource> resource;
+        uint64_t fenceValue = 0;
+    };
+    std::vector<RetiredResource> retired;
 };
 
 extern GpuContext g_gpu;

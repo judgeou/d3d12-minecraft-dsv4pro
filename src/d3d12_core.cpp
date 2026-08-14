@@ -301,6 +301,28 @@ void GpuContext::WaitForGpuIdle() {
     fenceValue++;
     CHECK_HR(queue->Signal(fence.Get(), fenceValue));
     WaitFence(fenceValue);
+    ReleaseRetiredResources();
+}
+
+void GpuContext::RetireResource(ComPtr<ID3D12Resource>& res, uint64_t untilFence) {
+    if (!res) return;
+    RetiredResource rr;
+    rr.resource = std::move(res);   // res becomes null
+    rr.fenceValue = untilFence;
+    retired.push_back(std::move(rr));
+}
+
+void GpuContext::ReleaseRetiredResources() {
+    if (retired.empty()) return;
+    uint64_t done = fence->GetCompletedValue();
+    auto it = retired.begin();
+    while (it != retired.end()) {
+        if (it->fenceValue <= done) {
+            it = retired.erase(it);   // destroys the ComPtr -> releases the buffer
+        } else {
+            ++it;
+        }
+    }
 }
 
 void GpuContext::WaitForFrameFence() {
@@ -310,6 +332,7 @@ void GpuContext::WaitForFrameFence() {
 void GpuContext::BeginFrame() {
     frameIndex = swapChain->GetCurrentBackBufferIndex();
     WaitForFrameFence();
+    ReleaseRetiredResources();
     CHECK_HR(allocators[frameIndex]->Reset());
     CHECK_HR(cmdList->Reset(allocators[frameIndex].Get(), nullptr));
     pendingUploads[frameIndex].clear();
@@ -419,6 +442,16 @@ void GpuContext::CreateAtlasSrv() {
 
 void GpuContext::UploadMesh(const void* vdata, UINT vstride, UINT vcount,
                             const void* idata, UINT icount, GpuMesh& out) {
+    // This chunk mesh is being replaced. The old buffers may still be read by
+    // frames submitted earlier this cycle (up to frameCount-1 frames still in
+    // flight), so retire them until the fence signaled at the end of this frame
+    // passes instead of freeing them now (freeing in-use buffers was causing
+    // DXGI_ERROR_DEVICE_REMOVED when placing/breaking blocks).
+    if (out.vb) RetireResource(out.vb, fenceValue + 1);
+    if (out.ib) RetireResource(out.ib, fenceValue + 1);
+    out.vb.Reset();
+    out.ib.Reset();
+
     UINT64 vbSize = (UINT64)vstride * vcount;
     UINT64 ibSize = (UINT64)sizeof(uint32_t) * icount;
 

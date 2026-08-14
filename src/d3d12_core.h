@@ -90,11 +90,12 @@ public:
     int frameIndex = 0;
 
     // Constant buffer (upload) persistent mapping.
-    // Per frame slot: [0..512) frame CB (perspective), [512..1024) UI projection CB.
-    // Per-draw tint/flags are bound as root 32-bit constants (no aliasing).
+    // Per frame slot: [0..512) frame CB (perspective), [512..1024) UI projection
+    // CB, [1024..1536) held-block projection CB. Per-draw tint/flags are bound
+    // as root 32-bit constants (no aliasing).
     ComPtr<ID3D12Resource> cbUpload;
     uint8_t* cbData = nullptr;
-    static const size_t kCbSlot = 1024;
+    static const size_t kCbSlot = 1536;
     D3D12_GPU_VIRTUAL_ADDRESS cbGpuBase = 0;
 
     // Pending upload resources kept alive until their frame fence completes.
@@ -125,8 +126,10 @@ public:
 
     D3D12_GPU_VIRTUAL_ADDRESS FrameCbGpu() const { return cbGpuBase + (size_t)frameIndex * kCbSlot; }
     D3D12_GPU_VIRTUAL_ADDRESS UiProjGpu() const { return cbGpuBase + (size_t)frameIndex * kCbSlot + 512; }
+    D3D12_GPU_VIRTUAL_ADDRESS BlockProjGpu() const { return cbGpuBase + (size_t)frameIndex * kCbSlot + 1024; }
     FrameConstants* FrameCb() { return (FrameConstants*)(cbData + (size_t)frameIndex * kCbSlot); }
     FrameConstants* UiProjCb() { return (FrameConstants*)(cbData + (size_t)frameIndex * kCbSlot + 512); }
+    FrameConstants* BlockProjCb() { return (FrameConstants*)(cbData + (size_t)frameIndex * kCbSlot + 1024); }
 
     // Read back the current back buffer into CPU memory (RGBA8).
     bool ReadBackBuffer(std::vector<uint8_t>& rgbaOut);

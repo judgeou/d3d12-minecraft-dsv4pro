@@ -126,6 +126,10 @@ void Renderer::Init() {
     ComPtr<ID3DBlob> psHL = CompileShader("PSMain_Highlight", "ps_5_0");
     ComPtr<ID3DBlob> vsUI = CompileShader("VSMain_UI", "vs_5_0");
     ComPtr<ID3DBlob> psUI = CompileShader("PSMain_UI", "ps_5_0");
+    ComPtr<ID3DBlob> vsHeld = CompileShader("VSMain_Held", "vs_5_0");
+    ComPtr<ID3DBlob> psHeld = CompileShader("PSMain_Held", "ps_5_0");
+    ComPtr<ID3DBlob> psHeldCutout = CompileShader("PSMain_HeldCutout", "ps_5_0");
+    ComPtr<ID3DBlob> psHeldTrans = CompileShader("PSMain_HeldTranslucent", "ps_5_0");
 
     ID3D12RootSignature* rs = g_gpu.rootSignature.Get();
 
@@ -153,6 +157,14 @@ void Renderer::Init() {
     psoBlockOpaque = MakePso(rs, vsBlock.Get(), psWorld.Get(), worldLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
     psoBlockTranslucent = MakePso(rs, vsBlock.Get(), psWater.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
+    // Held-item preview: same layout, but the vertex shader bakes the model
+    // matrix into viewProj (view = identity) for the corner-viewport pass.
+    psoHeldOpaque = MakePso(rs, vsHeld.Get(), psHeld.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
+    psoHeldCutout = MakePso(rs, vsHeld.Get(), psHeldCutout.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
+    psoHeldTranslucent = MakePso(rs, vsHeld.Get(), psHeldTrans.Get(), worldLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     psoSky = MakePso(rs, vsSky.Get(), psSky.Get(), nullptr, 0,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS);
@@ -277,30 +289,36 @@ void Renderer::CreateUiBuffers() {
     }
 }
 
+namespace {
+// Six faces of a unit cube centered on the origin. Each face's four corners are
+// ordered (bottom-left, bottom-right, top-right, top-left) in the face's local
+// view. Culling is disabled, so winding order is not important.
+const float3 kCubeCorners[6][4] = {
+    // +Y top
+    { {-0.5f, 0.5f,-0.5f}, { 0.5f, 0.5f,-0.5f}, { 0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f} },
+    // -Y bottom
+    { {-0.5f,-0.5f, 0.5f}, { 0.5f,-0.5f, 0.5f}, { 0.5f,-0.5f,-0.5f}, {-0.5f,-0.5f,-0.5f} },
+    // +X
+    { { 0.5f,-0.5f, 0.5f}, { 0.5f, 0.5f, 0.5f}, { 0.5f, 0.5f,-0.5f}, { 0.5f,-0.5f,-0.5f} },
+    // -X
+    { {-0.5f,-0.5f,-0.5f}, {-0.5f, 0.5f,-0.5f}, {-0.5f, 0.5f, 0.5f}, {-0.5f,-0.5f, 0.5f} },
+    // +Z
+    { { 0.5f,-0.5f, 0.5f}, { 0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f}, {-0.5f,-0.5f, 0.5f} },
+    // -Z
+    { {-0.5f,-0.5f,-0.5f}, {-0.5f, 0.5f,-0.5f}, { 0.5f, 0.5f,-0.5f}, { 0.5f,-0.5f,-0.5f} },
+};
+
+// Per-face directional shading, matching the world mesher (top 1.0, bottom 0.5,
+// east/west 0.8, north/south 0.6).
+const float kFaceShade[6] = { 1.0f, 0.5f, 0.8f, 0.8f, 0.6f, 0.6f };
+} // namespace
+
 GpuMesh& Renderer::GetBlockMesh(uint8_t blockId) {
     auto it = blockMeshes.find(blockId);
     if (it != blockMeshes.end()) return it->second;
 
     const BlockDef& def = BlockDefOf(blockId);
     int tiles[6] = { def.texTop, def.texBottom, def.texSide, def.texSide, def.texSide, def.texSide };
-
-    // Six faces of a unit cube centered on the origin. Each face's four corners
-    // are ordered (bottom-left, bottom-right, top-right, top-left) in the face's
-    // local view. Culling is disabled, so winding order is not important.
-    float3 corners[6][4] = {
-        // +Y top
-        { {-0.5f, 0.5f,-0.5f}, { 0.5f, 0.5f,-0.5f}, { 0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f} },
-        // -Y bottom
-        { {-0.5f,-0.5f, 0.5f}, { 0.5f,-0.5f, 0.5f}, { 0.5f,-0.5f,-0.5f}, {-0.5f,-0.5f,-0.5f} },
-        // +X
-        { { 0.5f,-0.5f, 0.5f}, { 0.5f, 0.5f, 0.5f}, { 0.5f, 0.5f,-0.5f}, { 0.5f,-0.5f,-0.5f} },
-        // -X
-        { {-0.5f,-0.5f,-0.5f}, {-0.5f, 0.5f,-0.5f}, {-0.5f, 0.5f, 0.5f}, {-0.5f,-0.5f, 0.5f} },
-        // +Z
-        { { 0.5f,-0.5f, 0.5f}, { 0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f}, {-0.5f,-0.5f, 0.5f} },
-        // -Z
-        { {-0.5f,-0.5f,-0.5f}, {-0.5f, 0.5f,-0.5f}, { 0.5f, 0.5f,-0.5f}, { 0.5f,-0.5f,-0.5f} },
-    };
 
     std::vector<WorldVertex> verts;
     std::vector<uint32_t> idx;
@@ -314,9 +332,9 @@ GpuMesh& Renderer::GetBlockMesh(uint8_t blockId) {
         uint32_t base = (uint32_t)verts.size();
         for (int k = 0; k < 4; k++) {
             WorldVertex wv;
-            wv.x = corners[f][k].x;
-            wv.y = corners[f][k].y;
-            wv.z = corners[f][k].z;
+            wv.x = kCubeCorners[f][k].x;
+            wv.y = kCubeCorners[f][k].y;
+            wv.z = kCubeCorners[f][k].z;
             wv.u = uv[k][0];
             wv.v = uv[k][1];
             wv.bright = 1.0f;
@@ -337,12 +355,91 @@ GpuMesh& Renderer::GetBlockMesh(uint8_t blockId) {
     return blockMeshes[blockId];
 }
 
+GpuMesh& Renderer::GetHeldCubeMesh(uint8_t blockId) {
+    auto it = heldCubeMeshes.find(blockId);
+    if (it != heldCubeMeshes.end()) return it->second;
+
+    const BlockDef& def = BlockDefOf(blockId);
+    int tiles[6] = { def.texTop, def.texBottom, def.texSide, def.texSide, def.texSide, def.texSide };
+
+    std::vector<WorldVertex> verts;
+    std::vector<uint32_t> idx;
+    verts.reserve(24);
+    idx.reserve(36);
+
+    for (int f = 0; f < 6; f++) {
+        float u0, v0, u1, v1;
+        g_atlas.TileUV(tiles[f], u0, v0, u1, v1);
+        float uv[4][2] = { { u0, v0 }, { u1, v0 }, { u1, v1 }, { u0, v1 } };
+        uint32_t base = (uint32_t)verts.size();
+        for (int k = 0; k < 4; k++) {
+            WorldVertex wv;
+            wv.x = kCubeCorners[f][k].x;
+            wv.y = kCubeCorners[f][k].y;
+            wv.z = kCubeCorners[f][k].z;
+            wv.u = uv[k][0];
+            wv.v = uv[k][1];
+            wv.bright = kFaceShade[f];
+            verts.push_back(wv);
+        }
+        idx.push_back(base + 0);
+        idx.push_back(base + 1);
+        idx.push_back(base + 2);
+        idx.push_back(base + 0);
+        idx.push_back(base + 2);
+        idx.push_back(base + 3);
+    }
+
+    GpuMesh m;
+    g_gpu.UploadMesh(verts.data(), (UINT)sizeof(WorldVertex), (UINT)verts.size(),
+                     idx.data(), (UINT)idx.size(), m);
+    heldCubeMeshes[blockId] = m;
+    return heldCubeMeshes[blockId];
+}
+
+GpuMesh& Renderer::GetHeldCrossMesh(uint8_t blockId) {
+    auto it = heldCrossMeshes.find(blockId);
+    if (it != heldCrossMeshes.end()) return it->second;
+
+    const BlockDef& def = BlockDefOf(blockId);
+    float u0, v0, u1, v1;
+    g_atlas.TileUV(def.texTop, u0, v0, u1, v1);
+
+    // Two vertical quads crossing at 90 degrees (an X seen from above),
+    // centered on the origin and billboard-facing the camera (+Z).
+    WorldVertex q[8];
+    // Quad 1 (diagonal \ when seen from above).
+    q[0] = { -0.5f, -0.5f, -0.5f, u0, v1, 1.0f };
+    q[1] = {  0.5f, -0.5f,  0.5f, u1, v1, 1.0f };
+    q[2] = {  0.5f,  0.5f,  0.5f, u1, v0, 1.0f };
+    q[3] = { -0.5f,  0.5f, -0.5f, u0, v0, 1.0f };
+    // Quad 2 (diagonal /).
+    q[4] = { -0.5f, -0.5f,  0.5f, u1, v1, 0.9f };
+    q[5] = {  0.5f, -0.5f, -0.5f, u0, v1, 0.9f };
+    q[6] = {  0.5f,  0.5f, -0.5f, u0, v0, 0.9f };
+    q[7] = { -0.5f,  0.5f,  0.5f, u1, v0, 0.9f };
+
+    std::vector<WorldVertex> verts(q, q + 8);
+    uint32_t idx[12] = {
+        0, 1, 2, 0, 2, 3,
+        4, 5, 6, 4, 6, 7,
+    };
+
+    GpuMesh m;
+    g_gpu.UploadMesh(verts.data(), (UINT)sizeof(WorldVertex), (UINT)verts.size(),
+                     idx, 12, m);
+    heldCrossMeshes[blockId] = m;
+    return heldCrossMeshes[blockId];
+}
+
 void Renderer::Render(World& world, const SceneState& sc, const HitResult& hit,
-                      int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
+                      int hotbarSlot, const uint8_t* hotbar, int hotbarCount,
+                      const HeldItemTransform& held) {
     stats = RenderStats{};
     RenderScene(world, sc, hit);   // 3D scene -> offscreen target (render resolution)
     BlitScene();                   // offscreen target -> back buffer (window resolution)
-    DrawUI(hotbarSlot, hotbar, hotbarCount);   // HUD -> back buffer (native resolution)
+    DrawHeldItem(sc, held, hotbar[hotbarSlot]);   // held block preview -> back buffer
+    DrawUI(hotbarSlot, hotbar, hotbarCount);      // HUD -> back buffer (native resolution)
 }
 
 void Renderer::RenderScene(World& world, const SceneState& sc, const HitResult& hit) {
@@ -518,10 +615,73 @@ void Renderer::BlitScene() {
     stats.totalDrawCalls++;
 }
 
+void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId) {
+    if (blockId == B_Air) return;
+    const BlockDef& def = BlockDefOf(blockId);
+
+    auto* cmd = g_gpu.cmdList.Get();
+    float W = (float)g_gpu.width, H = (float)g_gpu.height;
+
+    // Bottom-right square viewport.
+    float S = std::min(W, H) * 0.28f;
+    float margin = 8.0f;
+    float vx = W - S - margin;
+    float vy = H - S - margin;
+    D3D12_VIEWPORT vp = { vx, vy, S, S, 0.0f, 1.0f };
+    D3D12_RECT sr = { (LONG)vx, (LONG)vy, (LONG)(vx + S), (LONG)(vy + S) };
+    cmd->RSSetViewports(1, &vp);
+    cmd->RSSetScissorRects(1, &sr);
+
+    // The back-buffer depth has not been used since the scene rendered into its
+    // own depth target; clear it so the held cube depth-tests against itself.
+    cmd->ClearDepthStencilView(g_gpu.dsvHeap->GetCPUDescriptorHandleForHeapStart(),
+                               D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+
+    // Corner-view projection (identity view; the model is already in view space).
+    mat4 proj = PerspectiveFovLH(60.0f * (float)M_PI / 180.0f, 1.0f, 0.05f, 10.0f);
+    mat4 viewProj = MatMul(proj, held.model);
+
+    FrameConstants* bcb = g_gpu.BlockProjCb();
+    memset(bcb, 0, sizeof(FrameConstants));
+    SetMatColMajor(bcb->viewProj, viewProj);
+    bcb->cameraPos[0] = 0.0f; bcb->cameraPos[1] = 0.0f; bcb->cameraPos[2] = 0.0f; bcb->cameraPos[3] = 1.0f;
+    bcb->sunColor[0] = sc.sunColor.x; bcb->sunColor[1] = sc.sunColor.y; bcb->sunColor[2] = sc.sunColor.z; bcb->sunColor[3] = 1.0f;
+    bcb->ambient[0] = sc.ambient.x; bcb->ambient[1] = sc.ambient.y; bcb->ambient[2] = sc.ambient.z; bcb->ambient[3] = 1.0f;
+    bcb->misc[2] = sc.time; bcb->misc[3] = sc.sunIntensity;
+    bcb->playerLight[0] = sc.playerLightColor.x; bcb->playerLight[1] = sc.playerLightColor.y;
+    bcb->playerLight[2] = sc.playerLightColor.z; bcb->playerLight[3] = sc.playerLightRadius;
+
+    // Re-establish the game render state (root signature + atlas), since the
+    // blit step switched to its own root signature + descriptor heap.
+    cmd->SetGraphicsRootSignature(g_gpu.rootSignature.Get());
+    ID3D12DescriptorHeap* heaps[] = { g_gpu.srvHeap.Get() };
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetGraphicsRootConstantBufferView(0, g_gpu.BlockProjGpu());
+    cmd->SetGraphicsRootDescriptorTable(2, g_gpu.srvHeap->GetGPUDescriptorHandleForHeapStart());
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    GpuMesh& m = def.cross ? GetHeldCrossMesh(blockId) : GetHeldCubeMesh(blockId);
+    ID3D12PipelineState* pso = def.cross ? psoHeldCutout.Get()
+                               : def.transparent ? psoHeldTranslucent.Get()
+                               : psoHeldOpaque.Get();
+    cmd->SetPipelineState(pso);
+    cmd->IASetVertexBuffers(0, 1, &m.vbv);
+    cmd->IASetIndexBuffer(&m.ibv);
+    cmd->DrawIndexedInstanced((UINT)m.indexCount, 1, 0, 0, 0);
+    stats.totalDrawCalls++;
+}
+
 void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
     auto* cmd = g_gpu.cmdList.Get();
     int fi = g_gpu.frameIndex;
     float W = (float)g_gpu.width, H = (float)g_gpu.height;
+
+    // The held-item pass narrows the viewport/scissor to the corner region;
+    // restore the full window here for the HUD.
+    D3D12_VIEWPORT vp = { 0, 0, W, H, 0.0f, 1.0f };
+    D3D12_RECT sr = { 0, 0, (LONG)W, (LONG)H };
+    cmd->RSSetViewports(1, &vp);
+    cmd->RSSetScissorRects(1, &sr);
 
     // UI orthographic projection in its own CB region.
     mat4 ortho = OrthoLH(0.0f, W, H, 0.0f, 0.0f, 1.0f);

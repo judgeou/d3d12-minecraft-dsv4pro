@@ -113,6 +113,47 @@ inline mat4 LookAtLH(const float3& eye, const float3& at, const float3& up) {
     return r;
 }
 
+// Column-major transform helpers (used to compose the held-item model matrix).
+inline mat4 TranslateMat(const float3& t) {
+    mat4 r;
+    r.m[3][0] = t.x;
+    r.m[3][1] = t.y;
+    r.m[3][2] = t.z;
+    return r;
+}
+
+inline mat4 ScaleMat(float s) {
+    mat4 r;
+    r.m[0][0] = s;
+    r.m[1][1] = s;
+    r.m[2][2] = s;
+    return r;
+}
+
+inline mat4 RotateXMat(float a) {
+    mat4 r;
+    float c = cosf(a), s = sinf(a);
+    r.m[1][1] = c; r.m[1][2] = s;
+    r.m[2][1] = -s; r.m[2][2] = c;
+    return r;
+}
+
+inline mat4 RotateYMat(float a) {
+    mat4 r;
+    float c = cosf(a), s = sinf(a);
+    r.m[0][0] = c; r.m[0][2] = -s;
+    r.m[2][0] = s; r.m[2][2] = c;
+    return r;
+}
+
+inline mat4 RotateZMat(float a) {
+    mat4 r;
+    float c = cosf(a), s = sinf(a);
+    r.m[0][0] = c; r.m[0][1] = s;
+    r.m[1][0] = -s; r.m[1][1] = c;
+    return r;
+}
+
 struct Ray {
     float3 origin;
     float3 dir; // normalized

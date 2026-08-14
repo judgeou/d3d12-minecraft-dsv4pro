@@ -103,6 +103,42 @@ float4 PSMain_Water(PSIn i) : SV_TARGET {
     return float4(col, c.a / 255.0);
 }
 
+// ---------------- Held block (bottom-right HUD preview) ----------------
+// The corner-view projection and the item's camera-space model matrix are
+// combined into `viewProj` on the CPU (view = identity). i.worldPos is the
+// item-local position; the item sits close to the (camera) origin, so
+// PlayerLight() and distance-based effects still behave sensibly.
+PSIn VSMain_Held(VSIn i) {
+    PSIn o;
+    o.pos = mul(viewProj, float4(i.pos, 1.0));
+    o.uv = i.uv;
+    o.bright = i.bright;
+    o.worldPos = i.pos;
+    return o;
+}
+
+float4 PSMain_Held(PSIn i) : SV_TARGET {
+    float4 c = tex.Sample(samp, i.uv);
+    float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
+    float3 lit = c.rgb * i.bright * light;
+    return float4(lit, 1.0);
+}
+
+float4 PSMain_HeldCutout(PSIn i) : SV_TARGET {
+    float4 c = tex.Sample(samp, i.uv);
+    if (c.a < 0.5) discard;
+    float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
+    float3 lit = c.rgb * i.bright * light;
+    return float4(lit, 1.0);
+}
+
+float4 PSMain_HeldTranslucent(PSIn i) : SV_TARGET {
+    float4 c = tex.Sample(samp, i.uv);
+    float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
+    float3 lit = c.rgb * i.bright * light;
+    return float4(lit, c.a / 255.0);
+}
+
 // ---------------- Sky ----------------
 struct SkyOut {
     float4 pos : SV_POSITION;

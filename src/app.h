@@ -23,6 +23,7 @@ public:
 private:
     void BuildScene(SceneState& sc);
     void HandleInput();
+    void ComputeHeldTransform(HeldItemTransform& out, float dt);
     void Tick();
     void RunScreenshot();
     void RunSelfTest();
@@ -50,14 +51,23 @@ private:
     DebugUI debugUI;
 
     InputState input;
-    uint8_t hotbar[9] = { B_Grass, B_Dirt, B_Stone, B_Cobblestone, B_Planks,
-                          B_LogOak, B_LeavesOak, B_Glass, B_Sand };
+    static constexpr int kHotbarCount = 7;
+    uint8_t hotbar[kHotbarCount] = { B_Grass, B_Dirt, B_Stone, B_Planks,
+                                     B_LogOak, B_LeavesOak, B_Sand };
     int hotbarSlot = 0;
     float dayTime = 0.24f;
 
     float mouseDX = 0.0f, mouseDY = 0.0f;
     int wheelDelta = 0;
     bool prevL = false, prevR = false, prevF = false;
+
+    // Held-item preview animation state.
+    float heldBobPhase = 0.0f;    // advances with walking speed
+    float heldBreathTime = 0.0f;  // idle breathing clock
+    float heldSwitchTimer = 0.0f; // 1 -> 0 after a hotbar-slot switch
+    float heldTurnVel = 0.0f;     // smoothed horizontal look velocity (rad/s)
+    float heldTiltVel = 0.0f;     // smoothed vertical look velocity (rad/s)
+    int prevHotbarSlot = 0;
     bool running = true;
     bool mouseCaptured = false;
     bool mouseWanted = true;   // false while a UI window (ESC/F1) is open

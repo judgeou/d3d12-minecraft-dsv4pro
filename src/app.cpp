@@ -177,6 +177,71 @@ void App::BuildScene(SceneState& sc) {
     sc.fogStart = sc.fogEnd * 0.25f;
 }
 
+void App::ComputeHeldTransform(HeldItemTransform& out, float dt) {
+    // Slot-switch raise: trigger when the selected slot changes.
+    if (hotbarSlot != prevHotbarSlot) {
+        heldSwitchTimer = 1.0f;
+        prevHotbarSlot = hotbarSlot;
+    }
+
+    // Advance animation clocks.
+    heldBreathTime += dt;
+    heldSwitchTimer = std::max(0.0f, heldSwitchTimer - dt / 0.30f);
+
+    // Walking bob: phase advances with horizontal speed while grounded.
+    float hSpeed = sqrtf(player.vel.x * player.vel.x + player.vel.z * player.vel.z);
+    float bobWeight = (player.onGround && !player.flying) ? Clamp(hSpeed / 4.3f, 0.0f, 1.0f) : 0.0f;
+    if (bobWeight > 0.01f)
+        heldBobPhase += dt * (2.2f + hSpeed * 1.1f);
+
+    // View-inertia swing: smooth the per-frame mouse angular velocity.
+    const float sens = 0.0024f;
+    float yawVel = dt > 1e-3f ? input.mouseDX * sens / dt : 0.0f;   // + = turning right
+    float tiltVel = dt > 1e-3f ? -input.mouseDY * sens / dt : 0.0f; // + = looking up
+    float k = 1.0f - expf(-dt * 16.0f);
+    heldTurnVel += (yawVel - heldTurnVel) * k;
+    heldTiltVel += (tiltVel - heldTiltVel) * k;
+    heldTurnVel = Clamp(heldTurnVel, -5.0f, 5.0f);
+    heldTiltVel = Clamp(heldTiltVel, -5.0f, 5.0f);
+
+    // ---- Compose the camera-space model matrix ----
+    const float3 basePos = { 0.34f, -0.34f, 0.82f };
+    const float baseYaw = 0.62f;     // show the +X face
+    const float basePitch = -0.42f;  // tilt the top toward the camera
+    const float baseRoll = 0.10f;
+
+    // Plants (cross blocks) are held as a billboard facing the camera.
+    bool cross = BlockDefOf(hotbar[hotbarSlot]).cross;
+
+    float3 off = basePos;
+    float breathe = sinf(heldBreathTime * 1.4f);
+
+    // Idle breathing (gentle vertical drift) when not walking.
+    float breatheAmt = 1.0f - bobWeight;
+    off.y += breathe * 0.020f * breatheAmt;
+
+    // Walking bob: a vertical bounce with a slight side-to-side sway.
+    off.x += cosf(heldBobPhase) * 0.030f * bobWeight;
+    off.y += sinf(heldBobPhase * 2.0f) * 0.045f * bobWeight;
+
+    // View-inertia swing: the item lags behind camera rotation.
+    off.x += -heldTurnVel * 0.045f;  // turn right -> item lags left
+    off.y += -heldTiltVel * 0.045f;  // look up    -> item lags down
+
+    // Slot-switch raise: the new item rises from below and settles.
+    float p = 1.0f - heldSwitchTimer;
+    float ease = p * p * (3.0f - 2.0f * p);
+    off.y += -(1.0f - ease) * 0.20f + sinf(p * (float)M_PI) * 0.05f;
+
+    float scale = 0.69f * (1.0f + breathe * 0.012f * breatheAmt);
+
+    mat4 Rhold = cross ? mat4::Identity()
+                       : MatMul(RotateXMat(basePitch), MatMul(RotateYMat(baseYaw), RotateZMat(baseRoll)));
+    mat4 Rswing = MatMul(RotateXMat(heldTiltVel * 0.05f), RotateYMat(-heldTurnVel * 0.05f));
+
+    out.model = MatMul(TranslateMat(off), MatMul(Rswing, MatMul(Rhold, ScaleMat(scale))));
+}
+
 void App::HandleInput() {
     input = InputState();
 
@@ -220,7 +285,7 @@ void App::HandleInput() {
     wheelDelta = 0;
 
     // Hotbar selection via number keys.
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < kHotbarCount; i++) {
         if (keyDown('1' + i)) hotbarSlot = i;
     }
 }
@@ -239,8 +304,8 @@ void App::Tick() {
 
     if (input.flyToggle) player.flying = !player.flying;
     if (input.hotbarDelta != 0) {
-        hotbarSlot = (hotbarSlot - input.hotbarDelta / 120) % 9;
-        if (hotbarSlot < 0) hotbarSlot += 9;
+        hotbarSlot = (hotbarSlot - input.hotbarDelta / 120) % kHotbarCount;
+        if (hotbarSlot < 0) hotbarSlot += kHotbarCount;
     }
 
     // Mouse look.
@@ -321,7 +386,10 @@ void App::Tick() {
     SceneState sc;
     BuildScene(sc);
 
-    renderer.Render(world, sc, hit, hotbarSlot, hotbar, 9);
+    HeldItemTransform held;
+    ComputeHeldTransform(held, dt);
+
+    renderer.Render(world, sc, hit, hotbarSlot, hotbar, kHotbarCount, held);
 
     // Dear ImGui performance panel, drawn on top of the scene.
     DebugStats stats;
@@ -409,7 +477,10 @@ void App::RunScreenshot() {
     HitResult hit;
     hit.hit = false;
 
-    renderer.Render(world, sc, hit, hotbarSlot, hotbar, 9);
+    HeldItemTransform held;
+    ComputeHeldTransform(held, 0.0f);   // static held pose (no motion in screenshots)
+
+    renderer.Render(world, sc, hit, hotbarSlot, hotbar, kHotbarCount, held);
     std::vector<uint8_t> rgba;
     if (!g_gpu.ReadBackBuffer(rgba)) {
         fprintf(stderr, "Readback failed\n");

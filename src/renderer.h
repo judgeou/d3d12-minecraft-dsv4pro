@@ -21,6 +21,13 @@ struct SceneState {
 // Compute sky/sun/fog colors from the time of day (0..1).
 void ComputeSky(float time, SceneState& s);
 
+// Camera-space transform of the held (bottom-right preview) block. The view is
+// identity, so the model matrix maps the unit cube straight into view space;
+// the renderer multiplies it by the corner-view projection on the CPU.
+struct HeldItemTransform {
+    mat4 model;
+};
+
 // Draw-call counts collected by Renderer::Render (one frame's worth).
 struct RenderStats {
     int skyDrawCalls = 0;
@@ -38,6 +45,7 @@ public:
 
     ComPtr<ID3D12PipelineState> psoOpaque, psoCutout, psoTranslucent, psoSky, psoHighlight, psoUI, psoBlit;
     ComPtr<ID3D12PipelineState> psoBlockOpaque, psoBlockTranslucent;
+    ComPtr<ID3D12PipelineState> psoHeldOpaque, psoHeldCutout, psoHeldTranslucent;
     ComPtr<ID3D12RootSignature> blitRootSignature;
     ComPtr<ID3D12Resource> highlightVB;
     D3D12_VERTEX_BUFFER_VIEW highlightVBV{};
@@ -47,16 +55,24 @@ public:
     UINT uiCapacity = 0;
 
     void Init();
-    void Render(World& world, const SceneState& sc, const HitResult& hit, int hotbarSlot, const uint8_t* hotbar, int hotbarCount);
+    void Render(World& world, const SceneState& sc, const HitResult& hit, int hotbarSlot, const uint8_t* hotbar, int hotbarCount,
+                const HeldItemTransform& held);
 
 private:
     ComPtr<ID3DBlob> Compile(const char* entry, const char* target);
     void CreateUiBuffers();
     void RenderScene(World& world, const SceneState& sc, const HitResult& hit);
     void BlitScene();
+    void DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId);
     void DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount);
 
     // Unit-cube mesh per block type, used to draw falling/dynamic blocks.
     GpuMesh& GetBlockMesh(uint8_t blockId);
     std::unordered_map<uint8_t, GpuMesh> blockMeshes;
+
+    // Held-item meshes: per-face shaded cubes and camera-facing crosses.
+    GpuMesh& GetHeldCubeMesh(uint8_t blockId);
+    GpuMesh& GetHeldCrossMesh(uint8_t blockId);
+    std::unordered_map<uint8_t, GpuMesh> heldCubeMeshes;
+    std::unordered_map<uint8_t, GpuMesh> heldCrossMeshes;
 };

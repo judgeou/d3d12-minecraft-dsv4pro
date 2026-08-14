@@ -8,6 +8,7 @@ struct InputState {
     bool space = false, ctrl = false, shift = false;
     bool breakL = false, placeR = false;   // edge-triggered clicks this frame
     bool flyToggle = false;
+    bool gravityGunToggle = false;
     float mouseDX = 0.0f, mouseDY = 0.0f;
     int hotbarDelta = 0;
 };

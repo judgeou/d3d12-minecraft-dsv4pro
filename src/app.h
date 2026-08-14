@@ -57,9 +57,15 @@ private:
     int hotbarSlot = 0;
     float dayTime = 0.24f;
 
+    // Gravity gun state. `gravityGun` toggles the tool on/off (G key);
+    // `grabbedIndex` is the Dynamics() index of the block being held (-1 = none).
+    bool gravityGun = false;
+    int grabbedIndex = -1;
+    float holdDist = 2.5f;   // how far in front of the eye the block floats
+
     float mouseDX = 0.0f, mouseDY = 0.0f;
     int wheelDelta = 0;
-    bool prevL = false, prevR = false, prevF = false;
+    bool prevL = false, prevR = false, prevF = false, prevG = false;
 
     // Held-item preview animation state.
     float heldBobPhase = 0.0f;    // advances with walking speed

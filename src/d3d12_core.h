@@ -18,10 +18,13 @@ struct alignas(256) FrameConstants {
     float playerLight[4];   // xyz = player light color, w = radius
 };
 
-// Matches the HLSL cbuffer Draw (register b1). 32 bytes.
+// Matches the HLSL cbuffer Draw (register b1). 80 bytes (5 x float4).
 struct DrawConstants {
-    float tint[4];   // rgb color, a alpha
-    float flags[4];  // x = useTexture
+    float tint[4];    // rgb color, a alpha
+    float flags[4];   // x = useTexture
+    float rotCol0[4]; // 3x3 rotation matrix columns (4th component unused)
+    float rotCol1[4];
+    float rotCol2[4];
 };
 
 inline void SetMatColMajor(float* dst, const mat4& m) {

@@ -331,16 +331,94 @@ void PhysicsWorld::DestroyDynamic(int index) {
     dynamics.pop_back();
 }
 
+void PhysicsWorld::BeginHold(int index) {
+    if (!initialized) return;
+    if (index < 0 || index >= (int)dynamics.size()) return;
+    b3BodyId body = dynamics[index].body;
+    if (!b3Body_IsValid(body)) return;
+    // Kinematic: gravity stops acting, and UpdateHold teleports it each frame.
+    b3Body_SetType(body, b3_kinematicBody);
+    b3Body_SetAwake(body, true);
+    b3Body_SetLinearVelocity(body, b3Vec3_zero);
+}
+
+void PhysicsWorld::UpdateHold(int index, const b3Vec3& target, float dt) {
+    if (!initialized) return;
+    if (index < 0 || index >= (int)dynamics.size()) return;
+    b3BodyId body = dynamics[index].body;
+    if (!b3Body_IsValid(body)) return;
+    if (dt <= 1e-4f) dt = 1e-4f;
+
+    b3Vec3 cur = b3Body_GetPosition(body);
+    b3Quat rot = b3Body_GetRotation(body);
+    // Kinematic bodies push what they run into using their velocity, so derive
+    // the velocity from the per-frame displacement; keep the block from gaining
+    // absurd speed on a frame hitch.
+    b3Vec3 tgt = target;
+    b3Vec3 delta = b3Vec3{ tgt.x - cur.x, tgt.y - cur.y, tgt.z - cur.z };
+    float dlen = sqrtf(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+    float maxStep = 24.0f * dt;
+    if (dlen > maxStep) {
+        float s = maxStep / dlen;
+        delta.x *= s; delta.y *= s; delta.z *= s;
+        tgt = b3Vec3{ cur.x + delta.x, cur.y + delta.y, cur.z + delta.z };
+    }
+    b3Body_SetTransform(body, b3Pos{ tgt.x, tgt.y, tgt.z }, rot);
+    b3Body_SetLinearVelocity(body, b3Vec3{ delta.x / dt, delta.y / dt, delta.z / dt });
+    b3Body_SetAwake(body, true);
+}
+
+void PhysicsWorld::EndHold(int index, const b3Vec3& launchVel) {
+    if (!initialized) return;
+    if (index < 0 || index >= (int)dynamics.size()) return;
+    b3BodyId body = dynamics[index].body;
+    if (!b3Body_IsValid(body)) return;
+
+    // Restore dynamic so gravity takes over again.
+    b3Body_SetType(body, b3_dynamicBody);
+    b3Body_SetLinearVelocity(body, launchVel);
+
+    float speed = sqrtf(launchVel.x * launchVel.x + launchVel.y * launchVel.y + launchVel.z * launchVel.z);
+    if (speed > 1.0f) {
+        // Launched: unlock rotation and give the block a tumbling spin (angular
+        // momentum) so it flips end-over-end as it flies, like a thrown object.
+        b3MotionLocks locks = { false, false, false, false, false, false };
+        b3Body_SetMotionLocks(body, locks);
+        // Spin axis leans off the launch direction so the tumble looks natural
+        // rather than a pure barrel roll; magnitude scales with launch speed.
+        float mag = speed * 3.0f;
+        b3Vec3 axis = { launchVel.y - launchVel.z, launchVel.z - launchVel.x, launchVel.x - launchVel.y };
+        float alen = sqrtf(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
+        if (alen < 1e-3f) axis = b3Vec3{ 1.0f, 0.0f, 0.0f };
+        else { axis.x /= alen; axis.y /= alen; axis.z /= alen; }
+        b3Body_SetAngularVelocity(body, b3Vec3{ axis.x * mag, axis.y * mag, axis.z * mag });
+    } else {
+        // Gently released: unlock rotation too, so if the block's center of
+        // mass overhangs its support it topples off the edge and falls (instead
+        // of unrealistically sticking while mostly unsupported). No initial spin,
+        // so gravity takes over naturally.
+        b3MotionLocks locks = { false, false, false, false, false, false };
+        b3Body_SetMotionLocks(body, locks);
+        b3Body_SetAngularVelocity(body, b3Vec3_zero);
+    }
+    b3Body_SetAwake(body, true);
+}
+
 void PhysicsWorld::GatherDynamicBlocks(std::vector<DynamicBlockRender>& out) const {
     out.clear();
     out.reserve(dynamics.size());
     for (const auto& d : dynamics) {
         b3Vec3 p = b3Body_GetPosition(d.body);
+        b3Quat q = b3Body_GetRotation(d.body);
         DynamicBlockRender r;
         r.blockId = d.blockId;
         r.x = p.x;
         r.y = p.y;
         r.z = p.z;
+        r.qx = q.v.x;
+        r.qy = q.v.y;
+        r.qz = q.v.z;
+        r.qw = q.s;
         out.push_back(r);
     }
 }

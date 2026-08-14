@@ -122,8 +122,6 @@ void Renderer::Init() {
     ComPtr<ID3DBlob> psWater = CompileShader("PSMain_Water", "ps_5_0");
     ComPtr<ID3DBlob> vsSky = CompileShader("VSMain_Sky", "vs_5_0");
     ComPtr<ID3DBlob> psSky = CompileShader("PSMain_Sky", "ps_5_0");
-    ComPtr<ID3DBlob> vsHL = CompileShader("VSMain_Highlight", "vs_5_0");
-    ComPtr<ID3DBlob> psHL = CompileShader("PSMain_Highlight", "ps_5_0");
     ComPtr<ID3DBlob> vsUI = CompileShader("VSMain_UI", "vs_5_0");
     ComPtr<ID3DBlob> psUI = CompileShader("PSMain_UI", "ps_5_0");
     ComPtr<ID3DBlob> vsHeld = CompileShader("VSMain_Held", "vs_5_0");
@@ -137,9 +135,6 @@ void Renderer::Init() {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "COLOR", 0, DXGI_FORMAT_R32_FLOAT, 0, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
-    };
-    D3D12_INPUT_ELEMENT_DESC hlLayout[] = {
-        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
     };
     D3D12_INPUT_ELEMENT_DESC uiLayout[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -168,8 +163,6 @@ void Renderer::Init() {
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     psoSky = MakePso(rs, vsSky.Get(), psSky.Get(), nullptr, 0,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS);
-    psoHighlight = MakePso(rs, vsHL.Get(), psHL.Get(), hlLayout, 1,
-        D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS);
     psoUI = MakePso(rs, vsUI.Get(), psUI.Get(), uiLayout, 2,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, false);
 
@@ -227,44 +220,6 @@ void Renderer::Init() {
         ComPtr<ID3DBlob> psBlit = CompileShader("PSMain_Blit", "ps_5_0");
         psoBlit = MakePso(blitRootSignature.Get(), vsBlit.Get(), psBlit.Get(), nullptr, 0,
             D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS, false);
-    }
-
-    // Highlight line cube (upload heap, static).
-    {
-        const float e = 0.004f;
-        float mn = -e, mx = 1.0f + e;
-        float3 corners[8] = {
-            {mn,mn,mn},{mx,mn,mn},{mx,mx,mn},{mn,mx,mn},
-            {mn,mn,mx},{mx,mn,mx},{mx,mx,mx},{mn,mx,mx},
-        };
-        int edges[12][2] = {
-            {0,1},{1,2},{2,3},{3,0},
-            {4,5},{5,6},{6,7},{7,4},
-            {0,4},{1,5},{2,6},{3,7},
-        };
-        float3 lines[24];
-        for (int i = 0; i < 12; i++) {
-            lines[i * 2 + 0] = corners[edges[i][0]];
-            lines[i * 2 + 1] = corners[edges[i][1]];
-        }
-        D3D12_HEAP_PROPERTIES hp = {};
-        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-        hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
-        hp.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
-        hp.CreationNodeMask = 1; hp.VisibleNodeMask = 1;
-        D3D12_RESOURCE_DESC rd = {};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = sizeof(lines); rd.Height = 1; rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        CHECK_HR(g_gpu.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&highlightVB)));
-        void* p = nullptr;
-        CHECK_HR(highlightVB->Map(0, nullptr, &p));
-        memcpy(p, lines, sizeof(lines));
-        highlightVB->Unmap(0, nullptr);
-        highlightVBV.BufferLocation = highlightVB->GetGPUVirtualAddress();
-        highlightVBV.StrideInBytes = sizeof(float3);
-        highlightVBV.SizeInBytes = sizeof(lines);
     }
 
     CreateUiBuffers();
@@ -432,17 +387,84 @@ GpuMesh& Renderer::GetHeldCrossMesh(uint8_t blockId) {
     return heldCrossMeshes[blockId];
 }
 
-void Renderer::Render(World& world, const SceneState& sc, const HitResult& hit,
-                      int hotbarSlot, const uint8_t* hotbar, int hotbarCount,
-                      const HeldItemTransform& held) {
-    stats = RenderStats{};
-    RenderScene(world, sc, hit);   // 3D scene -> offscreen target (render resolution)
-    BlitScene();                   // offscreen target -> back buffer (window resolution)
-    DrawHeldItem(sc, held, hotbar[hotbarSlot]);   // held block preview -> back buffer
-    DrawUI(hotbarSlot, hotbar, hotbarCount);      // HUD -> back buffer (native resolution)
+GpuMesh& Renderer::GetGravityGunMesh() {
+    if (gravityGunMesh.indexCount != 0) return gravityGunMesh;
+
+    // Procedurally assembled gravity gun: a cluster of axis-aligned boxes, each
+    // textured with an existing atlas tile (no new assets/shaders). +X is the
+    // barrel (forward), +Y up, -Y the grip, matching the held-item orientation.
+    std::vector<WorldVertex> verts;
+    std::vector<uint32_t> idx;
+    verts.reserve(24 * 8);
+    idx.reserve(36 * 8);
+
+    auto addBox = [&](float x0, float y0, float z0, float x1, float y1, float z1, int tile) {
+        float u0, v0, u1, v1;
+        g_atlas.TileUV(tile, u0, v0, u1, v1);
+        float uv[4][2] = { { u0, v0 }, { u1, v0 }, { u1, v1 }, { u0, v1 } };
+        // Map the centered unit cube onto the axis-aligned box.
+        float3 corners[6][4];
+        for (int f = 0; f < 6; f++)
+            for (int k = 0; k < 4; k++) {
+                corners[f][k] = {
+                    x0 + (kCubeCorners[f][k].x + 0.5f) * (x1 - x0),
+                    y0 + (kCubeCorners[f][k].y + 0.5f) * (y1 - y0),
+                    z0 + (kCubeCorners[f][k].z + 0.5f) * (z1 - z0),
+                };
+            }
+        for (int f = 0; f < 6; f++) {
+            uint32_t base = (uint32_t)verts.size();
+            for (int k = 0; k < 4; k++) {
+                WorldVertex wv;
+                wv.x = corners[f][k].x;
+                wv.y = corners[f][k].y;
+                wv.z = corners[f][k].z;
+                wv.u = uv[k][0];
+                wv.v = uv[k][1];
+                wv.bright = kFaceShade[f];
+                verts.push_back(wv);
+            }
+            idx.push_back(base + 0);
+            idx.push_back(base + 1);
+            idx.push_back(base + 2);
+            idx.push_back(base + 0);
+            idx.push_back(base + 2);
+            idx.push_back(base + 3);
+        }
+    };
+
+    // Main body (chunky housing around the origin).
+    addBox(-0.40f, -0.15f, -0.16f, 0.42f, 0.15f, 0.16f, T_Stone);
+    // Barrel: extends forward (+X) from the body.
+    addBox(0.42f, -0.06f, -0.06f, 0.85f, 0.06f, 0.06f, T_IronOre);
+    // Muzzle ring (gold) at the barrel tip.
+    addBox(0.80f, -0.10f, -0.10f, 0.92f, 0.10f, 0.10f, T_GoldOre);
+    // Grip: down and slightly back (-Y).
+    addBox(-0.30f, -0.40f, -0.09f, -0.05f, -0.15f, 0.09f, T_Cobblestone);
+    // Top "claw" prongs (two dark plates rising above the body).
+    addBox(-0.20f, 0.15f, -0.16f, -0.02f, 0.40f, -0.04f, T_CoalOre);
+    addBox(-0.20f, 0.15f, 0.04f, -0.02f, 0.40f, 0.16f, T_CoalOre);
+    // Rear energy cell (blue-ish steel plate at the back).
+    addBox(-0.46f, -0.08f, -0.10f, -0.40f, 0.08f, 0.10f, T_DiamondOre);
+
+    GpuMesh m;
+    g_gpu.UploadMesh(verts.data(), (UINT)sizeof(WorldVertex), (UINT)verts.size(),
+                     idx.data(), (UINT)idx.size(), m);
+    gravityGunMesh = m;
+    return gravityGunMesh;
 }
 
-void Renderer::RenderScene(World& world, const SceneState& sc, const HitResult& hit) {
+void Renderer::Render(World& world, const SceneState& sc,
+                      int hotbarSlot, const uint8_t* hotbar, int hotbarCount,
+                      const HeldItemTransform& held, bool gravityGun) {
+    stats = RenderStats{};
+    RenderScene(world, sc);   // 3D scene -> offscreen target (render resolution)
+    BlitScene();                   // offscreen target -> back buffer (window resolution)
+    DrawHeldItem(sc, held, hotbar[hotbarSlot], gravityGun);   // held item / gravity gun -> back buffer
+    DrawUI(hotbarSlot, hotbar, hotbarCount);   // HUD -> back buffer (native resolution)
+}
+
+void Renderer::RenderScene(World& world, const SceneState& sc) {
     auto* cmd = g_gpu.cmdList.Get();
     UINT w = g_gpu.sceneWidth, h = g_gpu.sceneHeight;
 
@@ -542,7 +564,24 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const HitResult& 
                     ID3D12PipelineState* pso = wantTranslucent ? psoBlockTranslucent.Get() : psoBlockOpaque.Get();
                     DrawConstants dc = {};
                     dc.flags[0] = d.x; dc.flags[1] = d.y; dc.flags[2] = d.z; dc.flags[3] = 0.0f;
-                    cmd->SetGraphicsRoot32BitConstants(1, 8, &dc, 0);
+
+                    // Quaternion (qx,qy,qz,qw) -> 3x3 rotation columns, matching
+                    // b3MakeMatrixFromQuat so the mesh tumbles with the body.
+                    float qx = d.qx, qy = d.qy, qz = d.qz, qw = d.qw;
+                    float xx = qx * qx, yy = qy * qy, zz = qz * qz;
+                    float xy = qx * qy, xz = qx * qz, xw = qx * qw;
+                    float yz = qy * qz, yw = qy * qw, zw = qz * qw;
+                    dc.rotCol0[0] = 1.0f - 2.0f * (yy + zz);
+                    dc.rotCol0[1] = 2.0f * (xy + zw);
+                    dc.rotCol0[2] = 2.0f * (xz - yw);
+                    dc.rotCol1[0] = 2.0f * (xy - zw);
+                    dc.rotCol1[1] = 1.0f - 2.0f * (xx + zz);
+                    dc.rotCol1[2] = 2.0f * (yz + xw);
+                    dc.rotCol2[0] = 2.0f * (xz + yw);
+                    dc.rotCol2[1] = 2.0f * (yz - xw);
+                    dc.rotCol2[2] = 1.0f - 2.0f * (xx + yy);
+
+                    cmd->SetGraphicsRoot32BitConstants(1, 20, &dc, 0);
                     cmd->SetPipelineState(pso);
                     GpuMesh& m = GetBlockMesh(d.blockId);
                     cmd->IASetVertexBuffers(0, 1, &m.vbv);
@@ -553,20 +592,6 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const HitResult& 
                 }
             }
         }
-    }
-
-    // Block highlight.
-    if (hit.hit) {
-        cmd->SetPipelineState(psoHighlight.Get());
-        DrawConstants dc = {};
-        dc.tint[0] = 0.0f; dc.tint[1] = 0.0f; dc.tint[2] = 0.0f; dc.tint[3] = 1.0f;
-        dc.flags[0] = (float)hit.x; dc.flags[1] = (float)hit.y; dc.flags[2] = (float)hit.z; dc.flags[3] = 0.0f;
-        cmd->SetGraphicsRoot32BitConstants(1, 8, &dc, 0);
-        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
-        cmd->IASetVertexBuffers(0, 1, &highlightVBV);
-        cmd->DrawInstanced(24, 1, 0, 0);
-        stats.highlightDrawCalls++;
-        stats.totalDrawCalls++;
     }
 }
 
@@ -615,8 +640,10 @@ void Renderer::BlitScene() {
     stats.totalDrawCalls++;
 }
 
-void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId) {
-    if (blockId == B_Air) return;
+void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId, bool gravityGun) {
+    // In gravity-gun mode the held preview is the gun itself; otherwise it is
+    // the selected hotbar block (air shows nothing).
+    if (!gravityGun && blockId == B_Air) return;
     const BlockDef& def = BlockDefOf(blockId);
 
     auto* cmd = g_gpu.cmdList.Get();
@@ -660,8 +687,11 @@ void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held,
     cmd->SetGraphicsRootDescriptorTable(2, g_gpu.srvHeap->GetGPUDescriptorHandleForHeapStart());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    GpuMesh& m = def.cross ? GetHeldCrossMesh(blockId) : GetHeldCubeMesh(blockId);
-    ID3D12PipelineState* pso = def.cross ? psoHeldCutout.Get()
+    GpuMesh& m = gravityGun ? GetGravityGunMesh()
+                 : def.cross ? GetHeldCrossMesh(blockId)
+                 : GetHeldCubeMesh(blockId);
+    ID3D12PipelineState* pso = gravityGun ? psoHeldOpaque.Get()
+                               : def.cross ? psoHeldCutout.Get()
                                : def.transparent ? psoHeldTranslucent.Get()
                                : psoHeldOpaque.Get();
     cmd->SetPipelineState(pso);
@@ -715,7 +745,7 @@ void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
         DrawConstants dc = {};
         dc.tint[0] = r; dc.tint[1] = g; dc.tint[2] = b; dc.tint[3] = a;
         dc.flags[0] = useTex ? 1.0f : 0.0f;
-        cmd->SetGraphicsRoot32BitConstants(1, 8, &dc, 0);
+        cmd->SetGraphicsRoot32BitConstants(1, 20, &dc, 0);
         cmd->DrawInstanced(6, 1, start, 0);
         stats.uiDrawCalls++;
         stats.totalDrawCalls++;
@@ -732,8 +762,8 @@ void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
         float ct = 2.0f * uiScale;    // arm thickness
         UINT h0 = used; pushQuad(W * 0.5f - cw * 0.5f, H * 0.5f - ct * 0.5f, cw, ct, 0, 0, 1, 1);
         UINT h1 = used; pushQuad(W * 0.5f - ct * 0.5f, H * 0.5f - cw * 0.5f, ct, cw, 0, 0, 1, 1);
-        drawQuad(h0, 1, 1, 1, 0.9f, false);
-        drawQuad(h1, 1, 1, 1, 0.9f, false);
+        drawQuad(h0, 1.0f, 1.0f, 1.0f, 0.9f, false);
+        drawQuad(h1, 1.0f, 1.0f, 1.0f, 0.9f, false);
     }
 
     // Hotbar.

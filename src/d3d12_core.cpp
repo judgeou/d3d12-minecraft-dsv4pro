@@ -203,7 +203,7 @@ bool GpuContext::Init(HWND hwnd_, UINT w, UINT h, bool transparent) {
 
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        params[1].Constants.Num32BitValues = 8;      // tint (float4) + flags (float4)
+        params[1].Constants.Num32BitValues = 20;     // tint + flags + 3x3 rotation (5 x float4)
         params[1].Constants.ShaderRegister = 1;      // register(b1)
         params[1].Constants.RegisterSpace = 0;
 

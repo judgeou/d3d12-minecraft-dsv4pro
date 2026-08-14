@@ -38,7 +38,8 @@ struct FallingVoxel {
 // CPU-side snapshot of a dynamic block, gathered once per frame for rendering.
 struct DynamicBlockRender {
     uint8_t blockId = 0;
-    float x = 0.0f, y = 0.0f, z = 0.0f;
+    float x = 0.0f, y = 0.0f, z = 0.0f;   // world position (cube center)
+    float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;   // orientation (unit quaternion)
 };
 
 // Result of a ray cast against the dynamic (falling) blocks.
@@ -96,6 +97,17 @@ public:
 
     // Destroy the dynamic block at index (removes its body and rendering entry).
     void DestroyDynamic(int index);
+
+    // ---- Gravity gun support ----
+    // Begin holding the dynamic block at `index`: switch it to kinematic so it
+    // stops falling and can be teleported each frame by UpdateHold.
+    void BeginHold(int index);
+    // Teleport the held kinematic block toward `target` (world center) this frame.
+    void UpdateHold(int index, const b3Vec3& target, float dt);
+    // Stop holding: restore the dynamic type so gravity resumes. A non-zero
+    // `launchVel` launches the block (gravity-gun "shoot"); a zero velocity
+    // releases it gently in place.
+    void EndHold(int index, const b3Vec3& launchVel);
 
     b3WorldId GetWorldId() const { return worldId; }
 

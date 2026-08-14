@@ -43,27 +43,25 @@ public:
 
     RenderStats stats;
 
-    ComPtr<ID3D12PipelineState> psoOpaque, psoCutout, psoTranslucent, psoSky, psoHighlight, psoUI, psoBlit;
+    ComPtr<ID3D12PipelineState> psoOpaque, psoCutout, psoTranslucent, psoSky, psoUI, psoBlit;
     ComPtr<ID3D12PipelineState> psoBlockOpaque, psoBlockTranslucent;
     ComPtr<ID3D12PipelineState> psoHeldOpaque, psoHeldCutout, psoHeldTranslucent;
     ComPtr<ID3D12RootSignature> blitRootSignature;
-    ComPtr<ID3D12Resource> highlightVB;
-    D3D12_VERTEX_BUFFER_VIEW highlightVBV{};
 
     ComPtr<ID3D12Resource> uiVB[GpuContext::kMaxFrameCount];
     UIVertex* uiData[GpuContext::kMaxFrameCount] = {};
     UINT uiCapacity = 0;
 
     void Init();
-    void Render(World& world, const SceneState& sc, const HitResult& hit, int hotbarSlot, const uint8_t* hotbar, int hotbarCount,
-                const HeldItemTransform& held);
+    void Render(World& world, const SceneState& sc, int hotbarSlot, const uint8_t* hotbar, int hotbarCount,
+                const HeldItemTransform& held, bool gravityGun);
 
 private:
     ComPtr<ID3DBlob> Compile(const char* entry, const char* target);
     void CreateUiBuffers();
-    void RenderScene(World& world, const SceneState& sc, const HitResult& hit);
+    void RenderScene(World& world, const SceneState& sc);
     void BlitScene();
-    void DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId);
+    void DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId, bool gravityGun);
     void DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount);
 
     // Unit-cube mesh per block type, used to draw falling/dynamic blocks.
@@ -75,4 +73,9 @@ private:
     GpuMesh& GetHeldCrossMesh(uint8_t blockId);
     std::unordered_map<uint8_t, GpuMesh> heldCubeMeshes;
     std::unordered_map<uint8_t, GpuMesh> heldCrossMeshes;
+
+    // Procedural gravity-gun mesh (built once, reused every frame while the
+    // gravity gun is active).
+    GpuMesh& GetGravityGunMesh();
+    GpuMesh gravityGunMesh;
 };

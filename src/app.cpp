@@ -255,6 +255,7 @@ void App::HandleInput() {
         prevL = keyDown(VK_LBUTTON);
         prevR = keyDown(VK_RBUTTON);
         prevF = keyDown('F');
+        prevG = keyDown('G');
         return;
     }
 
@@ -277,6 +278,10 @@ void App::HandleInput() {
     bool curF = keyDown('F');
     input.flyToggle = curF && !prevF;
     prevF = curF;
+
+    bool curG = keyDown('G');
+    input.gravityGunToggle = curG && !prevG;
+    prevG = curG;
 
     input.mouseDX = mouseCaptured ? mouseDX : 0;
     input.mouseDY = mouseCaptured ? mouseDY : 0;
@@ -304,6 +309,14 @@ void App::Tick() {
     HandleInput();
 
     if (input.flyToggle) player.flying = !player.flying;
+    if (input.gravityGunToggle) {
+        gravityGun = !gravityGun;
+        // Turning the gun off gently releases whatever it was holding.
+        if (!gravityGun && grabbedIndex >= 0) {
+            physics.EndHold(grabbedIndex, b3Vec3_zero);
+            grabbedIndex = -1;
+        }
+    }
     if (input.hotbarDelta != 0) {
         hotbarSlot = (hotbarSlot - input.hotbarDelta / 120) % kHotbarCount;
         if (hotbarSlot < 0) hotbarSlot += kHotbarCount;
@@ -344,7 +357,42 @@ void App::Tick() {
     bool dynCloser = dynHit.index >= 0 && (!hit.hit || dynHit.dist < hit.dist);
     uint8_t blk = hotbar[hotbarSlot];
 
-    if (input.breakL) {
+    if (gravityGun) {
+        // ---- Gravity gun mode ----
+        // Keep the held block floating in front of the eye, a little below the
+        // view line so the player can see over it.
+        if (grabbedIndex >= 0) {
+            float3 fwd = dir;
+            float3 holdAt = {
+                eye.x + fwd.x * holdDist,
+                eye.y + fwd.y * holdDist - 0.25f,
+                eye.z + fwd.z * holdDist
+            };
+            physics.UpdateHold(grabbedIndex,
+                b3Vec3{ holdAt.x, holdAt.y, holdAt.z }, dt);
+        }
+
+        // Left click: launch the held block (if any).
+        if (input.breakL) {
+            if (grabbedIndex >= 0) {
+                float3 fwd = dir;
+                b3Vec3 launchVel = { fwd.x * 30.0f, fwd.y * 30.0f + 2.0f, fwd.z * 30.0f };
+                physics.EndHold(grabbedIndex, launchVel);
+                grabbedIndex = -1;
+            }
+        }
+        // Right click: grab the rigid body under the crosshair, or gently set
+        // the held block down.
+        if (input.placeR) {
+            if (grabbedIndex >= 0) {
+                physics.EndHold(grabbedIndex, b3Vec3_zero);
+                grabbedIndex = -1;
+            } else if (dynCloser) {
+                physics.BeginHold(dynHit.index);
+                grabbedIndex = dynHit.index;
+            }
+        }
+    } else if (input.breakL) {
         if (dynCloser) {
             // A falling (rigid-body) block wins when it is closer than any
             // voxel block; left-click removes it entirely.
@@ -355,8 +403,7 @@ void App::Tick() {
             world.AfterBlockEdit(bx, by, bz);
             hit = player.Raycast(6.0f);
         }
-    }
-    if (input.placeR) {
+    } else if (input.placeR) {
         if (dynCloser) {
             // Right-click on a rigid-body block spawns a new rigid body glued
             // (weld-jointed) to the clicked face, on the air side.
@@ -390,7 +437,7 @@ void App::Tick() {
     HeldItemTransform held;
     ComputeHeldTransform(held, dt);
 
-    renderer.Render(world, sc, hit, hotbarSlot, hotbar, kHotbarCount, held);
+    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, gravityGun);
 
     // Dear ImGui performance panel, drawn on top of the scene.
     DebugStats stats;
@@ -481,7 +528,7 @@ void App::RunScreenshot() {
     HeldItemTransform held;
     ComputeHeldTransform(held, 0.0f);   // static held pose (no motion in screenshots)
 
-    renderer.Render(world, sc, hit, hotbarSlot, hotbar, kHotbarCount, held);
+    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, false);
     std::vector<uint8_t> rgba;
     if (!g_gpu.ReadBackBuffer(rgba)) {
         fprintf(stderr, "Readback failed\n");

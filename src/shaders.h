@@ -19,6 +19,9 @@ cbuffer Frame : register(b0) {
 cbuffer Draw : register(b1) {
     float4 tint;   // rgb color, a = alpha (for solid-color draws)
     float4 flags;  // x = useTexture
+    float4 rotCol0; // 3x3 rotation matrix columns (4th component unused)
+    float4 rotCol1;
+    float4 rotCol2;
 };
 
 Texture2D tex : register(t0);
@@ -58,11 +61,15 @@ PSIn VSMain_World(VSIn i) {
 }
 
 // World vertex shader for dynamic (falling) blocks: the cube mesh is centered
-// on its body origin, and flags.xyz is the body's world position. Rotation is
-// locked, so a translation-only transform is exact.
+// on its body origin, and flags.xyz is the body's world position. The body's
+// orientation (a 3x3 rotation matrix built from rotCol0/1/2) rotates the mesh
+// so launched blocks visibly tumble.
 PSIn VSMain_Block(VSIn i) {
     PSIn o;
-    float3 worldPos = i.pos + flags.xyz;
+    float3 worldPos = flags.xyz
+        + rotCol0.xyz * i.pos.x
+        + rotCol1.xyz * i.pos.y
+        + rotCol2.xyz * i.pos.z;
     o.pos = mul(viewProj, float4(worldPos, 1.0));
     o.uv = i.uv;
     o.bright = i.bright;
@@ -166,25 +173,6 @@ float4 PSMain_Sky(SkyOut i) : SV_TARGET {
     float moon = smoothstep(0.9992, 0.9997, m);
     sky += float3(0.8, 0.8, 0.9) * moon * (1.0 - misc.w) * 0.7;
     return float4(sky, 1.0);
-}
-
-// ---------------- Highlight (block outline) ----------------
-struct HLIn {
-    float3 pos : POSITION;
-};
-struct HLOut {
-    float4 pos : SV_POSITION;
-};
-
-HLOut VSMain_Highlight(HLIn i) {
-    HLOut o;
-    float3 p = i.pos + flags.xyz;
-    o.pos = mul(viewProj, float4(p, 1.0));
-    return o;
-}
-
-float4 PSMain_Highlight(HLOut i) : SV_TARGET {
-    return float4(tint.rgb, 1.0);
 }
 
 // ---------------- UI ----------------

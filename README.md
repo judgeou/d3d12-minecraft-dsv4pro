@@ -29,16 +29,26 @@
 需要：
 
 - Windows 10/11 x64
-- Visual Studio 2022（含 C++ 桌面开发工作负载）
+- Visual Studio 2022 或更新版本（含「使用 C++ 的桌面开发」工作负载）
 - Windows 10/11 SDK（含 D3D12 头文件）
-- CMake 3.20+
+- CMake 3.20+ 与 Ninja
+
+最简单的方式是直接运行仓库自带的 `build.bat`（自动用 `vswhere` 定位 Visual Studio 并建立工具链环境）：
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release
+cmd /c build.bat
 ```
 
-生成的可执行文件为 `build\Release\minecraft.exe`。
+等价的手动命令如下（需先在「开发者命令提示符」中执行，或先运行 `vcvars64.bat` 建立环境）：
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+生成的可执行文件为 `build\minecraft.exe`。
+
+> 使用 Ninja 生成器是为了自动适配任意版本的 Visual Studio（2022 / 2026 及以后）。README 原先的 `-G "Visual Studio 17 2022" -A x64` 只匹配 VS 2022，而 CMake 3.29 尚无对应更新版本 VS 的生成器，在只装了新版 VS 的机器上会找不到工具链。
 
 > 本项目仅依赖 Windows SDK（d3d12 / dxgi / d3dcompiler 等），无任何第三方库。着色器以字符串内嵌在 `src/shaders.h`，运行时用 D3DCompile 编译为 SM5.0。
 
@@ -49,13 +59,13 @@ cmake --build build --config Release
 ### 交互模式（游戏）
 
 ```powershell
-build\Release\minecraft.exe
+build\minecraft.exe
 ```
 
 ### 截图模式（无窗口，用于验证渲染）
 
 ```powershell
-build\Release\minecraft.exe --screenshot shot.png --width 1920 --height 1080 --seed 1337
+build\minecraft.exe --screenshot shot.png --width 1920 --height 1080 --seed 1337
 ```
 
 该模式会同步生成世界、渲染一帧、回读到 CPU 并写出 PNG（内置极简 PNG 编码器，无需外部库），然后退出。

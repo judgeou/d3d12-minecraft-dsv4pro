@@ -110,6 +110,14 @@ float4 PSMain_Water(PSIn i) : SV_TARGET {
     return float4(col, c.a / 255.0);
 }
 
+// ---------------- Portal opening ----------------
+// Uses the world (block) vertex shader path (flags.xyz = portal center,
+// rotCol0/1/2 = orientation); outputs a flat tinted translucent color so the
+// portal opening reads as a clearly visible blue/orange surface.
+float4 PSMain_Portal(PSIn i) : SV_TARGET {
+    return float4(tint.rgb, tint.a);
+}
+
 // ---------------- Held block (bottom-right HUD preview) ----------------
 // The corner-view projection and the item's camera-space model matrix are
 // combined into `viewProj` on the CPU (view = identity). i.worldPos is the

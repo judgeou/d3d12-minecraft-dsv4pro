@@ -9,6 +9,7 @@ struct InputState {
     bool breakL = false, placeR = false;   // edge-triggered clicks this frame
     bool flyToggle = false;
     bool gravityGunToggle = false;
+    bool portalGunToggle = false;
     float mouseDX = 0.0f, mouseDY = 0.0f;
     int hotbarDelta = 0;
 };
@@ -30,6 +31,17 @@ public:
     bool flying = false;
 
     float width = 0.6f, height = 1.8f, eyeHeight = 1.62f;
+
+    // Frames a just-teleported player keeps its exit velocity without the
+    // movement keys pulling it back toward a portal (prevents the "bounce back
+    // through the doorway" on re-entering while holding W). Counts down each
+    // update; while > 0, horizontal velocity steering is skipped.
+    int portalLock = 0;
+
+    // Frames during which portal re-entry is ignored entirely. Set on teleport;
+    // prevents the player standing near a doorway (whose capsule straddles the
+    // portal plane) from repeatedly re-triggering the crossing and "jittering".
+    int portalCooldown = 0;
 
     World* world = nullptr;
 

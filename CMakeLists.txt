@@ -31,6 +31,7 @@ add_executable(minecraft
   src/d3d12_core.cpp
   src/debug_ui.cpp
   src/physics.cpp
+  src/portal.cpp
   ${IMGUI_DIR}/imgui.cpp
   ${IMGUI_DIR}/imgui_draw.cpp
   ${IMGUI_DIR}/imgui_tables.cpp

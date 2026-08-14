@@ -3,6 +3,7 @@
 #include "d3d12_core.h"
 #include "world.h"
 #include "player.h"
+#include "portal.h"
 
 struct SceneState {
     float3 camPos;
@@ -46,6 +47,7 @@ public:
     ComPtr<ID3D12PipelineState> psoOpaque, psoCutout, psoTranslucent, psoSky, psoUI, psoBlit;
     ComPtr<ID3D12PipelineState> psoBlockOpaque, psoBlockTranslucent;
     ComPtr<ID3D12PipelineState> psoHeldOpaque, psoHeldCutout, psoHeldTranslucent;
+    ComPtr<ID3D12PipelineState> psoPortal;
     ComPtr<ID3D12RootSignature> blitRootSignature;
 
     ComPtr<ID3D12Resource> uiVB[GpuContext::kMaxFrameCount];
@@ -54,14 +56,14 @@ public:
 
     void Init();
     void Render(World& world, const SceneState& sc, int hotbarSlot, const uint8_t* hotbar, int hotbarCount,
-                const HeldItemTransform& held, bool gravityGun);
+                const HeldItemTransform& held, bool gravityGun, bool portalGun, const PortalSystem* portals);
 
 private:
     ComPtr<ID3DBlob> Compile(const char* entry, const char* target);
     void CreateUiBuffers();
-    void RenderScene(World& world, const SceneState& sc);
+    void RenderScene(World& world, const SceneState& sc, const PortalSystem* portals);
     void BlitScene();
-    void DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId, bool gravityGun);
+    void DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId, bool gravityGun, bool portalGun);
     void DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount);
 
     // Unit-cube mesh per block type, used to draw falling/dynamic blocks.
@@ -78,4 +80,11 @@ private:
     // gravity gun is active).
     GpuMesh& GetGravityGunMesh();
     GpuMesh gravityGunMesh;
+
+    // Procedural portal-gun mesh (built once, reused while the portal gun is
+    // active), and a unit portal-opening quad (normal +Z, in the XY plane).
+    GpuMesh& GetPortalGunMesh();
+    GpuMesh portalGunMesh;
+    GpuMesh& GetPortalQuadMesh();
+    GpuMesh portalQuadMesh;
 };

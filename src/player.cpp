@@ -39,8 +39,16 @@ void Player::Update(float dt, const InputState& in) {
 
     float3 target = wish * speed;
     float k = Clamp(dt * 12.0f, 0.0f, 1.0f);
-    vel.x += (target.x - vel.x) * k;
-    vel.z += (target.z - vel.z) * k;
+    // While the portal exit velocity is "locked" (just teleported), keep the
+    // horizontal velocity instead of steering it back toward the input, so the
+    // player coasts out of the doorway rather than bouncing straight back in.
+    if (portalLock > 0) {
+        portalLock--;
+        // Leave vel.x/vel.z untouched so the exit impulse carries through.
+    } else {
+        vel.x += (target.x - vel.x) * k;
+        vel.z += (target.z - vel.z) * k;
+    }
 
     if (flying) {
         vel.y += (target.y - vel.y) * k;

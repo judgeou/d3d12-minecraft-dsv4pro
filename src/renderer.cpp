@@ -128,6 +128,7 @@ void Renderer::Init() {
     ComPtr<ID3DBlob> psHeld = CompileShader("PSMain_Held", "ps_5_0");
     ComPtr<ID3DBlob> psHeldCutout = CompileShader("PSMain_HeldCutout", "ps_5_0");
     ComPtr<ID3DBlob> psHeldTrans = CompileShader("PSMain_HeldTranslucent", "ps_5_0");
+    ComPtr<ID3DBlob> psPortal = CompileShader("PSMain_Portal", "ps_5_0");
 
     ID3D12RootSignature* rs = g_gpu.rootSignature.Get();
 
@@ -160,6 +161,10 @@ void Renderer::Init() {
     psoHeldCutout = MakePso(rs, vsHeld.Get(), psHeldCutout.Get(), worldLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
     psoHeldTranslucent = MakePso(rs, vsHeld.Get(), psHeldTrans.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
+    // Portal openings: world-space quads drawn translucent (no depth write), the
+    // vertex shader places them via flags.xyz + rotation (same path as blocks).
+    psoPortal = MakePso(rs, vsBlock.Get(), psPortal.Get(), worldLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     psoSky = MakePso(rs, vsSky.Get(), psSky.Get(), nullptr, 0,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS);
@@ -454,17 +459,115 @@ GpuMesh& Renderer::GetGravityGunMesh() {
     return gravityGunMesh;
 }
 
+GpuMesh& Renderer::GetPortalGunMesh() {
+    if (portalGunMesh.indexCount != 0) return portalGunMesh;
+
+    // Procedurally assembled portal gun: white/blue sci-fi housing with a
+    // distinctive triple-prong muzzle, matching the held-item orientation
+    // (+X barrel, +Y up, -Y grip).
+    std::vector<WorldVertex> verts;
+    std::vector<uint32_t> idx;
+    verts.reserve(24 * 8);
+    idx.reserve(36 * 8);
+
+    auto addBox = [&](float x0, float y0, float z0, float x1, float y1, float z1, int tile) {
+        float u0, v0, u1, v1;
+        g_atlas.TileUV(tile, u0, v0, u1, v1);
+        float uv[4][2] = { { u0, v0 }, { u1, v0 }, { u1, v1 }, { u0, v1 } };
+        float3 corners[6][4];
+        for (int f = 0; f < 6; f++)
+            for (int k = 0; k < 4; k++) {
+                corners[f][k] = {
+                    x0 + (kCubeCorners[f][k].x + 0.5f) * (x1 - x0),
+                    y0 + (kCubeCorners[f][k].y + 0.5f) * (y1 - y0),
+                    z0 + (kCubeCorners[f][k].z + 0.5f) * (z1 - z0),
+                };
+            }
+        for (int f = 0; f < 6; f++) {
+            uint32_t base = (uint32_t)verts.size();
+            for (int k = 0; k < 4; k++) {
+                WorldVertex wv;
+                wv.x = corners[f][k].x;
+                wv.y = corners[f][k].y;
+                wv.z = corners[f][k].z;
+                wv.u = uv[k][0];
+                wv.v = uv[k][1];
+                wv.bright = kFaceShade[f];
+                verts.push_back(wv);
+            }
+            idx.push_back(base + 0);
+            idx.push_back(base + 1);
+            idx.push_back(base + 2);
+            idx.push_back(base + 0);
+            idx.push_back(base + 2);
+            idx.push_back(base + 3);
+        }
+    };
+
+    // Main white body.
+    addBox(-0.42f, -0.16f, -0.16f, 0.40f, 0.16f, 0.16f, T_White);
+    // Dark barrel core extending forward (+X).
+    addBox(0.36f, -0.07f, -0.07f, 0.80f, 0.07f, 0.07f, T_IronOre);
+    // Triple prong muzzle (one up, one down, one side), marking it as a portal gun.
+    addBox(0.78f, 0.06f, -0.05f, 0.98f, 0.10f, 0.05f, T_DiamondOre);
+    addBox(0.78f, -0.10f, -0.05f, 0.98f, -0.06f, 0.05f, T_DiamondOre);
+    addBox(0.78f, -0.05f, 0.06f, 0.98f, 0.05f, 0.10f, T_GoldOre);
+    // Grip down and slightly back.
+    addBox(-0.28f, -0.42f, -0.09f, -0.04f, -0.16f, 0.09f, T_Cobblestone);
+    // Rounded rear cap (blue glass, hints at the energy cell).
+    addBox(-0.50f, -0.10f, -0.10f, -0.42f, 0.10f, 0.10f, T_Ice);
+
+    GpuMesh m;
+    g_gpu.UploadMesh(verts.data(), (UINT)sizeof(WorldVertex), (UINT)verts.size(),
+                     idx.data(), (UINT)idx.size(), m);
+    portalGunMesh = m;
+    return portalGunMesh;
+}
+
+GpuMesh& Renderer::GetPortalQuadMesh() {
+    if (portalQuadMesh.indexCount != 0) return portalQuadMesh;
+
+    // Unit disc (radius 1) in the XY plane, centered on the origin with +Z as its
+    // normal. The draw call scales it to each portal's elliptical half-axes
+    // (rotCol0 = u*rU, rotCol1 = v*rV) and orients it with rotCol2 = n.
+    const int N = 40;   // rim segments
+
+    std::vector<WorldVertex> verts;
+    std::vector<uint32_t> idx;
+    verts.reserve(N + 1);
+    idx.reserve(N * 3);
+
+    verts.push_back({ 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, 1.0f });
+    for (int i = 0; i <= N; i++) {
+        float a = (float)i / (float)N * 2.0f * (float)M_PI;
+        float ca = cosf(a), sa = sinf(a);
+        verts.push_back({ ca, sa, 0.0f, ca * 0.5f + 0.5f, 0.5f - sa * 0.5f, 1.0f });
+    }
+    for (int i = 0; i < N; i++) {
+        idx.push_back(0);
+        idx.push_back(1 + i);
+        idx.push_back(1 + i + 1);
+    }
+
+    GpuMesh m;
+    g_gpu.UploadMesh(verts.data(), (UINT)sizeof(WorldVertex), (UINT)verts.size(),
+                     idx.data(), (UINT)idx.size(), m);
+    portalQuadMesh = m;
+    return portalQuadMesh;
+}
+
 void Renderer::Render(World& world, const SceneState& sc,
                       int hotbarSlot, const uint8_t* hotbar, int hotbarCount,
-                      const HeldItemTransform& held, bool gravityGun) {
+                      const HeldItemTransform& held, bool gravityGun, bool portalGun,
+                      const PortalSystem* portals) {
     stats = RenderStats{};
-    RenderScene(world, sc);   // 3D scene -> offscreen target (render resolution)
+    RenderScene(world, sc, portals);   // 3D scene -> offscreen target (render resolution)
     BlitScene();                   // offscreen target -> back buffer (window resolution)
-    DrawHeldItem(sc, held, hotbar[hotbarSlot], gravityGun);   // held item / gravity gun -> back buffer
+    DrawHeldItem(sc, held, hotbar[hotbarSlot], gravityGun, portalGun);   // held item / guns -> back buffer
     DrawUI(hotbarSlot, hotbar, hotbarCount);   // HUD -> back buffer (native resolution)
 }
 
-void Renderer::RenderScene(World& world, const SceneState& sc) {
+void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSystem* portals) {
     auto* cmd = g_gpu.cmdList.Get();
     UINT w = g_gpu.sceneWidth, h = g_gpu.sceneHeight;
 
@@ -593,6 +696,44 @@ void Renderer::RenderScene(World& world, const SceneState& sc) {
             }
         }
     }
+
+    // Portal openings: flat translucent ellipses tinted blue/orange, positioned
+    // at each portal's own plane (already sitting in front of its wall). Drawn
+    // last (after translucent) so they read clearly.
+    if (portals) {
+        GpuMesh& qm = GetPortalQuadMesh();
+        static const float kPortalTint[PC_Count][4] = {
+            { 0.20f, 0.50f, 1.00f, 0.85f },   // blue
+            { 1.00f, 0.55f, 0.10f, 0.85f },   // orange
+        };
+        cmd->SetPipelineState(psoPortal.Get());
+        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        cmd->IASetVertexBuffers(0, 1, &qm.vbv);
+        cmd->IASetIndexBuffer(&qm.ibv);
+        for (int c = 0; c < PC_Count; c++) {
+            if (!portals->Active(c)) continue;
+            const Portal& P = portals->Get(c);
+            DrawConstants dc = {};
+            dc.tint[0] = kPortalTint[c][0];
+            dc.tint[1] = kPortalTint[c][1];
+            dc.tint[2] = kPortalTint[c][2];
+            dc.tint[3] = kPortalTint[c][3];
+            dc.flags[0] = P.center.x;
+            dc.flags[1] = P.center.y;
+            dc.flags[2] = P.center.z;
+            dc.flags[3] = 0.0f;
+            // Scale + orient the unit disc to the portal's ellipse:
+            // local X -> u*rU (long axis), local Y -> v*rV (short axis),
+            // local Z (normal) -> n.
+            dc.rotCol0[0] = P.u.x * P.rU; dc.rotCol0[1] = P.u.y * P.rU; dc.rotCol0[2] = P.u.z * P.rU; dc.rotCol0[3] = 0.0f;
+            dc.rotCol1[0] = P.v.x * P.rV; dc.rotCol1[1] = P.v.y * P.rV; dc.rotCol1[2] = P.v.z * P.rV; dc.rotCol1[3] = 0.0f;
+            dc.rotCol2[0] = P.n.x; dc.rotCol2[1] = P.n.y; dc.rotCol2[2] = P.n.z; dc.rotCol2[3] = 0.0f;
+            cmd->SetGraphicsRoot32BitConstants(1, 20, &dc, 0);
+            cmd->DrawIndexedInstanced((UINT)qm.indexCount, 1, 0, 0, 0);
+            stats.worldDrawCalls++;
+            stats.totalDrawCalls++;
+        }
+    }
 }
 
 void Renderer::BlitScene() {
@@ -640,10 +781,10 @@ void Renderer::BlitScene() {
     stats.totalDrawCalls++;
 }
 
-void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId, bool gravityGun) {
-    // In gravity-gun mode the held preview is the gun itself; otherwise it is
-    // the selected hotbar block (air shows nothing).
-    if (!gravityGun && blockId == B_Air) return;
+void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId, bool gravityGun, bool portalGun) {
+    // In gun modes the held preview is the active gun; otherwise it is the
+    // selected hotbar block (air shows nothing).
+    if (!gravityGun && !portalGun && blockId == B_Air) return;
     const BlockDef& def = BlockDefOf(blockId);
 
     auto* cmd = g_gpu.cmdList.Get();
@@ -688,9 +829,10 @@ void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held,
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     GpuMesh& m = gravityGun ? GetGravityGunMesh()
+                 : portalGun ? GetPortalGunMesh()
                  : def.cross ? GetHeldCrossMesh(blockId)
                  : GetHeldCubeMesh(blockId);
-    ID3D12PipelineState* pso = gravityGun ? psoHeldOpaque.Get()
+    ID3D12PipelineState* pso = (gravityGun || portalGun) ? psoHeldOpaque.Get()
                                : def.cross ? psoHeldCutout.Get()
                                : def.transparent ? psoHeldTranslucent.Get()
                                : psoHeldOpaque.Get();

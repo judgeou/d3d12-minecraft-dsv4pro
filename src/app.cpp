@@ -256,6 +256,7 @@ void App::HandleInput() {
         prevR = keyDown(VK_RBUTTON);
         prevF = keyDown('F');
         prevG = keyDown('G');
+        prevV = keyDown('V');
         return;
     }
 
@@ -276,8 +277,12 @@ void App::HandleInput() {
     prevL = curL; prevR = curR;
 
     bool curF = keyDown('F');
-    input.flyToggle = curF && !prevF;
+    input.portalGunToggle = curF && !prevF;
     prevF = curF;
+
+    bool curV = keyDown('V');
+    input.flyToggle = curV && !prevV;
+    prevV = curV;
 
     bool curG = keyDown('G');
     input.gravityGunToggle = curG && !prevG;
@@ -310,11 +315,24 @@ void App::Tick() {
 
     if (input.flyToggle) player.flying = !player.flying;
     if (input.gravityGunToggle) {
+        // Mutually exclusive tool: turning the gravity gun on turns the portal
+        // gun off, and vice versa.
         gravityGun = !gravityGun;
+        if (gravityGun) portalGun = false;
         // Turning the gun off gently releases whatever it was holding.
         if (!gravityGun && grabbedIndex >= 0) {
             physics.EndHold(grabbedIndex, b3Vec3_zero);
             grabbedIndex = -1;
+        }
+    }
+    if (input.portalGunToggle) {
+        portalGun = !portalGun;
+        if (portalGun) {
+            gravityGun = false;
+            if (grabbedIndex >= 0) {
+                physics.EndHold(grabbedIndex, b3Vec3_zero);
+                grabbedIndex = -1;
+            }
         }
     }
     if (input.hotbarDelta != 0) {
@@ -348,6 +366,11 @@ void App::Tick() {
     physics.Step(dt);
     player.Update(dt, input);
 
+    // Teleport anything that crossed a portal plane this frame (player and
+    // falling blocks), preserving momentum.
+    portals.UpdatePlayer(player);
+    portals.UpdateDynamics(physics);
+
     // Block interaction.
     HitResult hit = player.Raycast(6.0f);
     float3 eye = player.EyePos();
@@ -357,7 +380,36 @@ void App::Tick() {
     bool dynCloser = dynHit.index >= 0 && (!hit.hit || dynHit.dist < hit.dist);
     uint8_t blk = hotbar[hotbarSlot];
 
-    if (gravityGun) {
+    if (portalGun) {
+        // ---- Portal gun mode ----
+        // Left click fires the blue portal, right click the orange one. The shot
+        // only supplies the position and orientation: the portal is placed as a
+        // free-standing entity a short distance IN FRONT of the hit face (into
+        // the air), independent of the block grid behind it.
+        const float kLift = 0.05f;   // how far the portal plane sits off the wall face (just enough to avoid z-fighting)
+        auto firePortal = [&](int color) {
+            if (!hit.hit) return;
+            if (!IsSolidBlock(world.GetBlock(hit.x, hit.y, hit.z))) return;
+            float3 n = { (float)hit.nx, (float)hit.ny, (float)hit.nz };
+            // Face center, pushed out toward the air side by (0.5 + lift).
+            float cx = (float)hit.x + 0.5f + n.x * 0.5f + n.x * kLift;
+            float cy = (float)hit.y + 0.5f + n.y * 0.5f + n.y * kLift;
+            float cz = (float)hit.z + 0.5f + n.z * 0.5f + n.z * kLift;
+
+            // For a WALL portal (horizontal normal), the upright ellipse must not
+            // sink below the floor: raise its center so the ellipse's bottom edge
+            // rests on the top of the block below the hit block (the ground the
+            // wall stands on). The ellipse half-height is 0.9 (see Place).
+            if (hit.ny == 0) {
+                cy = (float)hit.y + 0.9f;
+            }
+
+            float3 center = { cx, cy, cz };
+            portals.Place(color, center, n);
+        };
+        if (input.breakL) firePortal(PC_Blue);
+        if (input.placeR) firePortal(PC_Orange);
+    } else if (gravityGun) {
         // ---- Gravity gun mode ----
         // Keep the held block floating in front of the eye, a little below the
         // view line so the player can see over it.
@@ -382,7 +434,8 @@ void App::Tick() {
             }
         }
         // Right click: grab the rigid body under the crosshair, or gently set
-        // the held block down.
+        // the held block down. If a solid voxel block is targeted instead, pull
+        // it out of the grid, turn it into a rigid body, and grab it.
         if (input.placeR) {
             if (grabbedIndex >= 0) {
                 physics.EndHold(grabbedIndex, b3Vec3_zero);
@@ -390,6 +443,19 @@ void App::Tick() {
             } else if (dynCloser) {
                 physics.BeginHold(dynHit.index);
                 grabbedIndex = dynHit.index;
+            } else if (hit.hit) {
+                uint8_t b = world.GetBlock(hit.x, hit.y, hit.z);
+                if (IsSolidBlock(b)) {
+                    // Remove the voxel from the grid and let any structure that
+                    // just lost its support topple, then spawn the pulled block
+                    // as a fresh rigid body (it is the newest, hence the last).
+                    world.SetBlock(hit.x, hit.y, hit.z, B_Air);
+                    world.AfterBlockEdit(hit.x, hit.y, hit.z);
+                    int idx = (int)physics.Dynamics().size();
+                    physics.SpawnFallingBlock(hit.x, hit.y, hit.z, b);
+                    physics.BeginHold(idx);
+                    grabbedIndex = idx;
+                }
             }
         }
     } else if (input.breakL) {
@@ -437,7 +503,7 @@ void App::Tick() {
     HeldItemTransform held;
     ComputeHeldTransform(held, dt);
 
-    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, gravityGun);
+    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, gravityGun, portalGun, &portals);
 
     // Dear ImGui performance panel, drawn on top of the scene.
     DebugStats stats;
@@ -528,7 +594,7 @@ void App::RunScreenshot() {
     HeldItemTransform held;
     ComputeHeldTransform(held, 0.0f);   // static held pose (no motion in screenshots)
 
-    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, false);
+    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, false, false, &portals);
     std::vector<uint8_t> rgba;
     if (!g_gpu.ReadBackBuffer(rgba)) {
         fprintf(stderr, "Readback failed\n");
@@ -690,6 +756,131 @@ void App::RunSelfTest() {
             fprintf(stdout, "[selftest] walk-push: sand x %.2f -> %.2f (delta %.2f) player x=%.2f\n",
                     startX, endX, endX - startX, player.pos.x);
         }
+    }
+
+    // 5. Portals: build two walls, place free-standing portals a short distance
+    //    in front of each wall's -X face (blue on wall A, orange on wall B), then
+    //    fly the player through the blue portal and confirm they emerge near the
+    //    orange portal. Also launch a sand block through the blue portal.
+    {
+        int gz = 40;
+        int wy = 100;                 // floating, far above terrain
+        int ax = 60, bx2 = 72;        // the two walls
+
+        auto buildWall = [&](int wx) {
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dz = -1; dz <= 1; dz++)
+                    world.SetBlock(wx, wy + dy, gz + dz, B_Stone);
+        };
+        buildWall(ax);
+        buildWall(bx2);
+
+        // Place the blue portal on wall A's west (-X) face, and the orange portal
+        // on wall B's EAST (+X) face, so the player walks +X through blue and
+        // emerges facing +X (out the far side of wall B), walking clear.
+        float3 nBlue = { -1.0f, 0.0f, 0.0f };
+        float3 nOrange = { 1.0f, 0.0f, 0.0f };
+        float3 cBlue   = { (float)ax - 0.05f, (float)wy + 0.9f, (float)gz + 0.5f };
+        float3 cOrange = { (float)bx2 + 1.0f + 0.05f, (float)wy + 0.9f, (float)gz + 0.5f };
+        bool pb = portals.Place(PC_Blue, cBlue, nBlue);
+        bool po = portals.Place(PC_Orange, cOrange, nOrange);
+        fprintf(stdout, "[selftest] portal place: blue=%d orange=%d\n", pb ? 1 : 0, po ? 1 : 0);
+
+        // Fly the player into the blue portal.
+        player.flying = true;
+        player.pos = { (float)ax - 4.0f, (float)wy + 0.5f, (float)gz + 0.5f };
+        player.vel = { 0.0f, 0.0f, 0.0f };
+        player.yaw = (float)(M_PI / 2.0);   // face +X toward the blue portal
+        player.pitch = 0.0f;
+
+        for (int i = 0; i < 5; i++) {
+            physics.Step(dt);
+            player.Update(dt, noInput);
+            portals.UpdatePlayer(player);
+            portals.UpdateDynamics(physics);
+        }
+        float beforeX = player.pos.x;
+
+        InputState walk;
+        walk.w = true;
+        for (int i = 0; i < 240; i++) {
+            physics.Step(dt);
+            player.Update(dt, walk);
+            portals.UpdatePlayer(player);
+            portals.UpdateDynamics(physics);
+        }
+        float3 fwd = player.Forward();
+        fprintf(stdout, "[selftest] portal player: before=%.2f after=%.2f fwd=(%.2f,%.2f,%.2f) [walked +X clear=%d]\n",
+                beforeX, player.pos.x, fwd.x, fwd.y, fwd.z, player.pos.x > (float)bx2 + 4.0f ? 1 : 0);
+
+        // Launch a sand block through the blue portal.
+        {
+            int bx = ax - 2, by = wy, bz = gz;
+            world.SetBlock(bx, by, bz, B_Sand);
+            world.AfterBlockEdit(bx, by, bz);
+            b3BodyId sb = b3_nullBodyId;
+            for (auto& d : physics.Dynamics()) {
+                b3Vec3 p = b3Body_GetPosition(d.body);
+                if (d.blockId == B_Sand && fabsf(p.x - (bx + 0.5f)) < 1.0f) { sb = d.body; break; }
+            }
+            if (b3Body_IsValid(sb)) {
+                b3Body_SetTransform(sb, b3Pos{ (float)bx + 0.5f, (float)by + 0.5f, (float)bz + 0.5f }, b3Quat_identity);
+                b3Body_SetLinearVelocity(sb, b3Vec3{ 40.0f, 0.0f, 0.0f });
+                b3Body_SetAwake(sb, true);
+                bool blockTeleported = false;
+                for (int i = 0; i < 30; i++) {
+                    physics.Step(dt);
+                    player.Update(dt, noInput);
+                    portals.UpdatePlayer(player);
+                    portals.UpdateDynamics(physics);
+                    b3Vec3 p2 = b3Body_GetPosition(sb);
+                    if (fabsf(p2.x - (float)bx2) < 3.0f) blockTeleported = true;
+                }
+                b3Vec3 fbp = b3Body_GetPosition(sb);
+                fprintf(stdout, "[selftest] portal block: final=(%.2f,%.2f) teleported=%d\n",
+                        fbp.x, fbp.y, blockTeleported ? 1 : 0);
+            }
+        }
+    }
+
+    // 6. Floor portals: two floating platforms, a blue portal on platform A's
+    //    top face and an orange one on platform B's top face. The player stands
+    //    on A, falls through the blue floor portal, and must emerge STANDING on
+    //    platform B (not dropped through/under the floor).
+    {
+        int gz = 24;
+        int wy = 90;                 // floating, far above terrain
+        int ax = 40, bx2 = 56;       // the two platform columns
+
+        auto buildPlatform = [&](int wx) {
+            for (int dz = -1; dz <= 1; dz++)
+                world.SetBlock(wx, wy, gz + dz, B_Stone);   // single-top platform
+        };
+        buildPlatform(ax);
+        buildPlatform(bx2);
+
+        // Floor portals: normal +Y, center flush on the top face.
+        float3 nUp = { 0.0f, 1.0f, 0.0f };
+        float3 cBlue   = { (float)ax  + 0.5f, (float)wy + 1.0f + 0.05f, (float)gz + 0.5f };
+        float3 cOrange = { (float)bx2 + 0.5f, (float)wy + 1.0f + 0.05f, (float)gz + 0.5f };
+        portals.ClearAll();
+        portals.Place(PC_Blue, cBlue, nUp);
+        portals.Place(PC_Orange, cOrange, nUp);
+
+        // Stand the player just above platform A's blue floor portal.
+        player.flying = false;
+        player.pos = { (float)ax + 0.5f, (float)wy + 2.2f, (float)gz + 0.5f };
+        player.vel = { 0.0f, -2.0f, 0.0f };
+        player.yaw = (float)(M_PI / 2.0);
+        player.pitch = 0.0f;
+
+        for (int i = 0; i < 5; i++) { physics.Step(dt); player.Update(dt, noInput); portals.UpdatePlayer(player); portals.UpdateDynamics(physics); }
+        for (int i = 0; i < 120; i++) { physics.Step(dt); player.Update(dt, noInput); portals.UpdatePlayer(player); portals.UpdateDynamics(physics); }
+
+        bool onB = fabsf(player.pos.x - ((float)bx2 + 0.5f)) < 2.0f;
+        float feetVsFloor = player.pos.y - (float)(wy + 1);
+        fprintf(stdout, "[selftest] portal floor: feet=%.2f vsBfloor=%.2f onB=%d (feet should be ~0, NOT below -0.5)\n",
+                player.pos.y, feetVsFloor, onB ? 1 : 0);
     }
 
     fprintf(stdout, "[selftest] done\n");

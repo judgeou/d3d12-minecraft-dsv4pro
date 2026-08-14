@@ -6,6 +6,7 @@
 #include "player.h"
 #include "debug_ui.h"
 #include "physics.h"
+#include "portal.h"
 
 class App {
 public:
@@ -47,6 +48,7 @@ private:
     World world;
     Player player;
     PhysicsWorld physics;
+    PortalSystem portals;
     Renderer renderer;
     DebugUI debugUI;
 
@@ -63,9 +65,14 @@ private:
     int grabbedIndex = -1;
     float holdDist = 2.5f;   // how far in front of the eye the block floats
 
+    // Portal gun state. `portalGun` toggles the tool on/off (F key). While
+    // active, left-click fires the blue portal and right-click fires the orange
+    // portal (both attach to a targeted solid block's face).
+    bool portalGun = false;
+
     float mouseDX = 0.0f, mouseDY = 0.0f;
     int wheelDelta = 0;
-    bool prevL = false, prevR = false, prevF = false, prevG = false;
+    bool prevL = false, prevR = false, prevF = false, prevG = false, prevV = false;
 
     // Held-item preview animation state.
     float heldBobPhase = 0.0f;    // advances with walking speed

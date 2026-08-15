@@ -61,6 +61,10 @@ public:
     void NewFrame(float frameTimeMs);
     // Build the performance panel (call between NewFrame() and Render()).
     void Draw(const DebugStats& stats);
+    // Full-screen loading screen with a real progress bar (call between
+    // NewFrame() and Render()).
+    void DrawLoading(float progress, int generated, int totalGen,
+                     int meshed, int totalMeshable);
     // Build the game settings window (call between NewFrame() and Render()).
     // renderScale is edited in place (0.25 .. 2.0 of the window resolution).
     // gravityGunOffsetX/Y edit the full-screen gravity-gun viewmodel position;

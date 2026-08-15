@@ -44,8 +44,13 @@ private:
     void CenterCursor();
     void TogglePerfPanel();
     void ToggleSettings();
+    void ToggleBorderlessFullscreen();
     void UpdateMouseCapture();
     void GatherStats(DebugStats& s, float dtMs);
+    void ComputeLoadingProgress(float& progress, int& generated, int& totalGen,
+                               int& meshed, int& totalMeshable);
+    void RenderLoadingFrame(float dt, float progress, int generated, int totalGen,
+                            int meshed, int totalMeshable);
 
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 
@@ -119,11 +124,15 @@ private:
     float heldTiltVel = 0.0f;     // smoothed vertical look velocity (rad/s)
     int prevHotbarSlot = 0;
     bool running = true;
+    bool loading = true;    // friendly loading screen with real streaming progress
     bool mouseCaptured = false;
     bool mouseWanted = true;   // true = game owns the mouse (hidden/clipped); false = UI owns it
     bool showPerfPanel = false;
     bool perfPanelUiMouse = false; // perf panel is open and currently owns the mouse
     bool showSettings = false;
+    bool borderlessFullscreen = false;
+    WINDOWPLACEMENT windowedPlacement{};
+    LONG_PTR windowedStyle = 0;
     float renderScale = 1.0f;  // 0.25 .. 2.0 of the window resolution
 
     LARGE_INTEGER perfFreq{}, lastTime{};

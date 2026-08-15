@@ -143,6 +143,66 @@ void DebugUI::NewFrame(float frameTimeMs) {
     if ((int)history.size() > kHistorySize) history.erase(history.begin());
 }
 
+void DebugUI::DrawLoading(float progress, int generated, int totalGen,
+                          int meshed, int totalMeshable) {
+    if (!initialized) return;
+
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(io.DisplaySize);
+    ImGui::Begin("##LoadingScreen", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                 ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+                 ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoInputs |
+                 ImGuiWindowFlags_NoBackground);
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 pos = ImGui::GetWindowPos();
+    ImVec2 size = ImGui::GetWindowSize();
+    ImVec2 center(pos.x + size.x * 0.5f, pos.y + size.y * 0.5f);
+
+    // Friendly dark-blue background with a subtle center glow.
+    dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), IM_COL32(12, 16, 24, 255));
+    dl->AddCircleFilled(center, size.y * 0.42f, IM_COL32(34, 44, 64, 255), 96);
+    dl->AddCircleFilled(center, size.y * 0.30f, IM_COL32(26, 34, 50, 255), 96);
+
+    const char* title = "Minecraft (D3D12)";
+    ImVec2 titleSize = ImGui::CalcTextSize(title);
+    dl->AddText(ImVec2(center.x - titleSize.x * 0.5f, pos.y + size.y * 0.30f),
+                IM_COL32(240, 240, 245, 255), title);
+
+    const char* subtitle = "\xe6\xad\xa3\xe5\x9c\xa8\xe7\x94\x9f\xe6\x88\x90\xe4\xb8\x96\xe7\x95\x8c\xef\xbc\x8c\xe8\xaf\xb7\xe7\xa8\x8d\xe5\x80\x99..."; // UTF-8 "正在生成世界，请稍候..."
+    ImVec2 subSize = ImGui::CalcTextSize(subtitle);
+    dl->AddText(ImVec2(center.x - subSize.x * 0.5f, pos.y + size.y * 0.40f),
+                IM_COL32(180, 190, 205, 255), subtitle);
+
+    // Progress bar.
+    float barW = size.x * 0.56f;
+    float barH = 16.0f;
+    if (barW < 120.0f) barW = 120.0f;
+    ImVec2 barMin(center.x - barW * 0.5f, pos.y + size.y * 0.53f);
+    ImVec2 barMax(center.x + barW * 0.5f, barMin.y + barH);
+    float p = progress < 0.0f ? 0.0f : (progress > 1.0f ? 1.0f : progress);
+    dl->AddRectFilled(barMin, barMax, IM_COL32(255, 255, 255, 22), 8.0f);
+    dl->AddRectFilled(barMin, ImVec2(barMin.x + barW * p, barMax.y), IM_COL32(94, 190, 94, 255), 8.0f);
+    dl->AddRect(barMin, barMax, IM_COL32(255, 255, 255, 46), 8.0f, 0, 1.0f);
+
+    char pct[32];
+    snprintf(pct, sizeof(pct), "%.0f%%", p * 100.0f);
+    ImVec2 pctSize = ImGui::CalcTextSize(pct);
+    dl->AddText(ImVec2(center.x - pctSize.x * 0.5f, barMin.y + barH + 10.0f),
+                IM_COL32(235, 235, 240, 255), pct);
+
+    char counts[160];
+    snprintf(counts, sizeof(counts), "\xe5\x9c\xb0\xe5\xbd\xa2  %d / %d      \xe7\xbd\x91\xe6\xa0\xbc  %d / %d",
+             generated, totalGen, meshed, totalMeshable);
+    ImVec2 countsSize = ImGui::CalcTextSize(counts);
+    dl->AddText(ImVec2(center.x - countsSize.x * 0.5f, barMin.y + barH + 36.0f),
+                IM_COL32(165, 175, 190, 255), counts);
+
+    ImGui::End();
+}
+
 void DebugUI::Draw(const DebugStats& s) {
     if (!initialized) return;
 

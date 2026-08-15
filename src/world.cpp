@@ -535,7 +535,11 @@ void World::BuildDirtyRegions() {
 // ---------------------------------------------------------------------------
 
 void World::BuildInitial(int pcx, int pcz) {
-    int R = renderDistance;
+    BuildInitial(pcx, pcz, renderDistance);
+}
+
+void World::BuildInitial(int pcx, int pcz, int radius) {
+    int R = radius;
     for (int dz = -R; dz <= R; dz++)
         for (int dx = -R; dx <= R; dx++) {
             if (dx * dx + dz * dz > R * R) continue;
@@ -561,10 +565,15 @@ void World::Update(int pcx, int pcz) {
     int R = renderDistance;
     statChunksGeneratedThisFrame = 0;
     statMeshesBuiltThisFrame = 0;
-    // Generate missing chunks.
-    for (int dz = -R; dz <= R; dz++)
-        for (int dx = -R; dx <= R; dx++) {
-            if (dx * dx + dz * dz > R * R) continue;
+
+    // The chunk the player is standing in (and its 8 immediate neighbors) must
+    // exist before physics steps this frame: the player must never be standing
+    // on a missing collider. This is a fixed-size 3x3 generation, so the very
+    // first frame after launch does a few milliseconds of work instead of the
+    // old full render-distance generation.
+    const int kUrgentRadius = 1;
+    for (int dz = -kUrgentRadius; dz <= kUrgentRadius; dz++) {
+        for (int dx = -kUrgentRadius; dx <= kUrgentRadius; dx++) {
             int cx = pcx + dx, cz = pcz + dz;
             Chunk* c = GetOrCreateChunk(cx, cz);
             if (!c->generated) {
@@ -573,6 +582,28 @@ void World::Update(int pcx, int pcz) {
                 statChunksGeneratedThisFrame++;
             }
         }
+    }
+
+    // Fill in the rest of the view radius incrementally, closest chunks first,
+    // so the first interactive frame stays short and the world streams in over
+    // the next few frames.
+    int genBudget = 2;
+    for (int ring = kUrgentRadius + 1; ring <= R && genBudget > 0; ring++) {
+        for (int dz = -ring; dz <= ring && genBudget > 0; dz++) {
+            for (int dx = -ring; dx <= ring && genBudget > 0; dx++) {
+                if (dx * dx + dz * dz > R * R) continue;
+                int cx = pcx + dx, cz = pcz + dz;
+                Chunk* c = GetOrCreateChunk(cx, cz);
+                if (!c->generated) {
+                    GenerateChunk(cx, cz);
+                    c->dirty = true;
+                    genBudget--;
+                    statChunksGeneratedThisFrame++;
+                }
+            }
+        }
+    }
+
     // Build a few dirty meshes per frame (closest first).
     int budget = 3;
     for (int ring = 0; ring <= R && budget > 0; ring++) {

@@ -67,7 +67,20 @@ void PhysicsWorld::SyncChunk(Chunk& c) {
     // 6 directions with axis + sign, matching the render mesher's face normals.
     auto solidAt = [&](int x, int y, int z) -> bool {
         if (!world) return false;
-        return IsSolidBlock(world->GetBlock(x, y, z));
+        if (y < 0 || y >= CHUNK_H) return false;   // top/bottom of the world are air
+        int ncx = (int)floorf((float)x / CHUNK_X);
+        int ncz = (int)floorf((float)z / CHUNK_Z);
+        Chunk* n = world->GetChunk(ncx, ncz);
+        // Streaming: a not-yet-generated neighbor is treated as solid rather
+        // than air. This keeps the physics mesh from baking temporary walls on
+        // the edge of the generated area (walls that would otherwise persist
+        // after the neighbor is generated). The player is never allowed to
+        // stand on a missing chunk; World::Update generates the 3x3 around the
+        // player before physics runs.
+        if (!n || !n->generated) return true;
+        int lx = x - ncx * CHUNK_X;
+        int lz = z - ncz * CHUNK_Z;
+        return IsSolidBlock(n->GetBlock(lx, y, lz));
     };
 
     for (int ly = 0; ly < CHUNK_H; ly++) {

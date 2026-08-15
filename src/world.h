@@ -62,8 +62,9 @@ public:
     ChunkRegion* GetOrCreateRegion(int gx, int gz);
     bool NeighborsReady(int cx, int cz);
 
-    void BuildInitial(int pcx, int pcz);   // synchronous full build
-    void Update(int pcx, int pcz);         // incremental
+    void BuildInitial(int pcx, int pcz);          // synchronous full build
+    void BuildInitial(int pcx, int pcz, int radius); // synchronous build of the given chunk radius
+    void Update(int pcx, int pcz);                // incremental / streamed build
 
     // After a block was placed/broken at (x,y,z), make any blocks that lost
     // support (sand/gravel, or floating blocks) fall as dynamic rigid bodies.

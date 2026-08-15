@@ -200,6 +200,45 @@ void App::ToggleSettings() {
     if (!mouseWanted) CenterCursor();
 }
 
+void App::ToggleBorderlessFullscreen() {
+    if (!g_gpu.device) return;
+
+    if (!borderlessFullscreen) {
+        // Save the windowed state so Enter can toggle back to the original
+        // position/size/style.
+        windowedPlacement = {};
+        windowedPlacement.length = sizeof(windowedPlacement);
+        GetWindowPlacement(hwnd, &windowedPlacement);
+        windowedStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
+
+        // Use the monitor nearest to the current window for borderless
+        // fullscreen (not necessarily the primary monitor).
+        HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = {};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(monitor, &mi)) return;
+
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(hwnd, HWND_TOP,
+                     mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        borderlessFullscreen = true;
+    } else {
+        // Restore the previous overlapped window. WM_SIZE will resize the
+        // swap chain and offscreen target automatically.
+        SetWindowLongPtrW(hwnd, GWL_STYLE, windowedStyle);
+        SetWindowPos(hwnd, HWND_NOTOPMOST,
+                     windowedPlacement.rcNormalPosition.left,
+                     windowedPlacement.rcNormalPosition.top,
+                     windowedPlacement.rcNormalPosition.right - windowedPlacement.rcNormalPosition.left,
+                     windowedPlacement.rcNormalPosition.bottom - windowedPlacement.rcNormalPosition.top,
+                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        borderlessFullscreen = false;
+    }
+}
+
 void App::UpdateMouseCapture() {
     // The settings window always owns the mouse while it is open. The perf
     // panel only owns it while perfPanelUiMouse is set; after an outside click
@@ -390,6 +429,29 @@ void App::Tick() {
     float dt = (float)(now.QuadPart - lastTime.QuadPart) / (float)perfFreq.QuadPart;
     lastTime = now;
 
+    int pcx = (int)floorf(player.pos.x / CHUNK_X);
+    int pcz = (int)floorf(player.pos.z / CHUNK_Z);
+
+    // Friendly loading screen: stream the world in the background and show the
+    // real generation/meshing progress. Gameplay input is ignored until the
+    // world is ready, so the player never acts before the world is loaded.
+    if (loading) {
+        input = InputState();
+        mouseDX = 0; mouseDY = 0; wheelDelta = 0;
+
+        g_gpu.BeginFrame();
+        world.Update(pcx, pcz);
+
+        float progress;
+        int generated, totalGen, meshed, totalMeshable;
+        ComputeLoadingProgress(progress, generated, totalGen, meshed, totalMeshable);
+        RenderLoadingFrame(dt, progress, generated, totalGen, meshed, totalMeshable);
+
+        g_gpu.EndFrame();
+        if (progress >= 1.0f) loading = false;
+        return;
+    }
+
     HandleInput();
 
     if (input.flyToggle) player.flying = !player.flying;
@@ -439,9 +501,6 @@ void App::Tick() {
     player.yaw += input.mouseDX * sens;
     player.pitch -= input.mouseDY * sens;
     player.pitch = Clamp(player.pitch, -1.55f, 1.55f);
-
-    int pcx = (int)floorf(player.pos.x / CHUNK_X);
-    int pcz = (int)floorf(player.pos.z / CHUNK_Z);
 
     // Apply any pending render-resolution change (edited in the F1 settings
     // window) before the command list is opened, so the offscreen target can be
@@ -718,6 +777,87 @@ void App::Tick() {
     debugUI.Render();
 
     g_gpu.EndFrame();
+}
+
+void App::ComputeLoadingProgress(float& progress, int& generated, int& totalGen,
+                                 int& meshed, int& totalMeshable) {
+    int R = world.renderDistance;
+    int pcx = (int)floorf(player.pos.x / CHUNK_X);
+    int pcz = (int)floorf(player.pos.z / CHUNK_Z);
+
+    generated = 0;
+    totalGen = 0;
+    meshed = 0;
+    totalMeshable = 0;
+
+    // Count real, per-chunk progress against the chunks that belong to the
+    // current render distance around the player.
+    for (int dz = -R; dz <= R; dz++) {
+        for (int dx = -R; dx <= R; dx++) {
+            if (dx * dx + dz * dz > R * R) continue;
+            totalGen++;
+
+            Chunk* c = world.GetChunk(pcx + dx, pcz + dz);
+            bool gen = c && c->generated;
+            if (gen) {
+                generated++;
+                if (c->hasMesh) meshed++;
+            }
+
+            // A chunk can only become meshable once all 8 neighbors are inside
+            // the generated circle; those are the chunks whose meshes the
+            // streaming loader will actually build.
+            bool meshable = true;
+            for (int ndz = -1; ndz <= 1 && meshable; ndz++) {
+                for (int ndx = -1; ndx <= 1; ndx++) {
+                    if (ndx == 0 && ndz == 0) continue;
+                    int nx = dx + ndx, nz = dz + ndz;
+                    if (nx * nx + nz * nz > R * R) {
+                        meshable = false;
+                        break;
+                    }
+                }
+            }
+            if (meshable) totalMeshable++;
+        }
+    }
+
+    float genP = totalGen > 0 ? (float)generated / (float)totalGen : 0.0f;
+    float meshP = totalMeshable > 0 ? (float)meshed / (float)totalMeshable : genP;
+    // Terrain generation is the heavier part of the work, so it contributes
+    // more to the bar; meshing is the smaller final pass.
+    progress = Clamp(genP * 0.65f + meshP * 0.35f, 0.0f, 1.0f);
+}
+
+void App::RenderLoadingFrame(float dt, float progress, int generated, int totalGen,
+                             int meshed, int totalMeshable) {
+    auto* cmd = g_gpu.cmdList.Get();
+    int fi = g_gpu.frameIndex;
+
+    // The loading screen renders directly into the back buffer, exactly like
+    // the normal scene path does, so ImGui can draw on top of a clean clear.
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = g_gpu.rtv[fi].Get();
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    cmd->ResourceBarrier(1, &b);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = g_gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    rtvH.ptr += (SIZE_T)fi * g_gpu.rtvDescSize;
+
+    D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)g_gpu.width, (float)g_gpu.height, 0.0f, 1.0f };
+    D3D12_RECT sr = { 0, 0, (LONG)g_gpu.width, (LONG)g_gpu.height };
+    cmd->RSSetViewports(1, &vp);
+    cmd->RSSetScissorRects(1, &sr);
+    cmd->OMSetRenderTargets(1, &rtvH, FALSE, nullptr);
+
+    float clear[4] = { 0.05f, 0.07f, 0.10f, 1.0f };
+    cmd->ClearRenderTargetView(rtvH, clear, 0, nullptr);
+
+    debugUI.NewFrame(dt * 1000.0f);
+    debugUI.DrawLoading(progress, generated, totalGen, meshed, totalMeshable);
+    debugUI.Render();
 }
 
 void App::GatherStats(DebugStats& s, float dtMs) {
@@ -1503,11 +1643,15 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         return 0;
     case WM_KEYDOWN:
+        // The loading screen owns the keyboard; ignore gameplay toggles.
+        if (s_app && s_app->loading) return 0;
         // Only act on the initial press (ignore key auto-repeat, bit 30).
         if (wParam == VK_ESCAPE && s_app && !(lParam & 0x40000000))
             s_app->TogglePerfPanel();
         else if (wParam == VK_F1 && s_app && !(lParam & 0x40000000))
             s_app->ToggleSettings();
+        else if (wParam == VK_RETURN && s_app && !(lParam & 0x40000000))
+            s_app->ToggleBorderlessFullscreen();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);

@@ -170,7 +170,7 @@ bool GpuContext::Init(HWND hwnd_, UINT w, UINT h, bool transparent) {
     // Descriptor heaps for the offscreen scene target (render resolution).
     {
         D3D12_DESCRIPTOR_HEAP_DESC h = {};
-        h.NumDescriptors = 1;
+        h.NumDescriptors = 2;   // [0] resolved scene target, [1] MSAA scene target
         h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         CHECK_HR(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&sceneRtvHeap)));
@@ -333,17 +333,20 @@ void GpuContext::CreateDepthBuffer() {
 void GpuContext::CreateSceneTarget() {
     UINT nw = (UINT)std::max(1, (int)lroundf((float)width * renderScale));
     UINT nh = (UINT)std::max(1, (int)lroundf((float)height * renderScale));
-    if (sceneTarget && sceneWidth == nw && sceneHeight == nh) return;
+    if (sceneTarget && sceneWidth == nw && sceneHeight == nh && builtMsaaCount == msaaCount) return;
 
     // A previous target may still be referenced by in-flight frames. (On the
     // first creation the fence does not exist yet, so only wait when replacing.)
     if (sceneTarget) WaitForGpuIdle();
     sceneTarget.Reset();
+    sceneMsaa.Reset();
     sceneDepth.Reset();
     sceneWidth = nw;
     sceneHeight = nh;
+    builtMsaaCount = msaaCount;
 
-    // Color target: RGBA8, render target + shader resource (blit source).
+    // Resolved color target: RGBA8, sample count 1. It is both the blit source
+    // (SRV) and, when MSAA is off, the scene render target (RTV slot 0).
     {
         D3D12_RESOURCE_DESC d = {};
         d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -357,7 +360,7 @@ void GpuContext::CreateSceneTarget() {
         d.SampleDesc.Quality = 0;
         d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        // Created in SRV state so the first per-frame barrier (SRV -> RTV) is valid.
+        // Created in SRV state so the first per-frame barrier is valid.
         CHECK_HR(device->CreateCommittedResource(&DefaultHeap(), D3D12_HEAP_FLAG_NONE, &d,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&sceneTarget)));
         device->CreateRenderTargetView(sceneTarget.Get(), nullptr, sceneRtvHeap->GetCPUDescriptorHandleForHeapStart());
@@ -373,7 +376,30 @@ void GpuContext::CreateSceneTarget() {
         device->CreateShaderResourceView(sceneTarget.Get(), &srv, sceneSrvHeap->GetCPUDescriptorHandleForHeapStart());
     }
 
-    // Depth target: D32.
+    // MSAA color target (only when enabled). Created in RESOLVE_SOURCE state so
+    // the first frame's RESOLVE_SOURCE -> RENDER_TARGET transition is legal.
+    if (msaaCount > 1) {
+        D3D12_RESOURCE_DESC d = {};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Alignment = 0;
+        d.Width = sceneWidth;
+        d.Height = sceneHeight;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleDesc.Count = msaaCount;
+        d.SampleDesc.Quality = 0;
+        d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        CHECK_HR(device->CreateCommittedResource(&DefaultHeap(), D3D12_HEAP_FLAG_NONE, &d,
+            D3D12_RESOURCE_STATE_RESOLVE_SOURCE, nullptr, IID_PPV_ARGS(&sceneMsaa)));
+
+        D3D12_CPU_DESCRIPTOR_HANDLE rtvH = sceneRtvHeap->GetCPUDescriptorHandleForHeapStart();
+        rtvH.ptr += rtvDescSize;   // slot 1
+        device->CreateRenderTargetView(sceneMsaa.Get(), nullptr, rtvH);
+    }
+
+    // Depth target: D32, with the same sample count as the active color target.
     {
         D3D12_RESOURCE_DESC d = {};
         d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -383,7 +409,7 @@ void GpuContext::CreateSceneTarget() {
         d.DepthOrArraySize = 1;
         d.MipLevels = 1;
         d.Format = DXGI_FORMAT_D32_FLOAT;
-        d.SampleDesc.Count = 1;
+        d.SampleDesc.Count = msaaCount;
         d.SampleDesc.Quality = 0;
         d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
@@ -486,6 +512,32 @@ void GpuContext::CreatePortalTargets() {
 
 void GpuContext::SetRenderScale(float scale) {
     renderScale = Clamp(scale, kMinRenderScale, kMaxRenderScale);
+    CreateSceneTarget();
+}
+
+void GpuContext::SetMsaa(UINT count) {
+    if (!device) return;
+
+    // Clamp to the highest supported sample count that is <= the requested one.
+    // D3D12 guarantees 1x support; 2x/4x/8x are queried at runtime.
+    UINT chosen = 1;
+    if (count > 1) {
+        UINT candidates[] = { count, 4, 2 };
+        for (UINT c : candidates) {
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q = {};
+            q.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            q.SampleCount = c;
+            q.Flags = D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE;
+            if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                                      &q, sizeof(q))) && q.NumQualityLevels > 0) {
+                chosen = c;
+                break;
+            }
+        }
+    }
+
+    if (chosen == msaaCount && sceneTarget) return;
+    msaaCount = chosen;
     CreateSceneTarget();
 }
 

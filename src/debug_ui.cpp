@@ -291,7 +291,7 @@ void DebugUI::Draw(const DebugStats& s) {
     ImGui::End();
 }
 
-void DebugUI::DrawSettings(float& renderScale, float& gravityGunOffsetX, float& gravityGunOffsetY,
+void DebugUI::DrawSettings(float& renderScale, int& msaa, float& gravityGunOffsetX, float& gravityGunOffsetY,
                            float& gravityGunYaw, float& gravityGunPitch, float& gravityGunRoll,
                            float& gravityGunHoldOffsetX, float& gravityGunHoldOffsetY,
                            float& portalGunOffsetX, float& portalGunOffsetY,
@@ -326,6 +326,17 @@ void DebugUI::DrawSettings(float& renderScale, float& gravityGunOffsetX, float& 
     ImGui::Text("模式: %s", mode);
 
     if (ImGui::Button("重置为 100%")) renderScale = 1.0f;
+
+    ImGui::Separator();
+    ImGui::TextColored(ImVec4(0.4f, 0.9f, 1.0f, 1.0f), "MSAA 抗锯齿");
+    const char* msaaItems[] = { "关闭 (1x)", "2x MSAA", "4x MSAA", "8x MSAA" };
+    int msaaIndex = (msaa >= 8) ? 3 : (msaa >= 4) ? 2 : (msaa >= 2) ? 1 : 0;
+    if (ImGui::Combo("MSAA", &msaaIndex, msaaItems, 4)) {
+        msaa = (msaaIndex == 3) ? 8 : (msaaIndex == 2) ? 4 : (msaaIndex == 1) ? 2 : 1;
+    }
+    if (msaa > 1 && (UINT)msaa != g_gpu.msaaCount)
+        ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "应用后将在下一帧生效");
+    ImGui::TextWrapped("MSAA 在渲染分辨率基础上进行多重采样，边缘更平滑。");
 
     ImGui::Separator();
     ImGui::TextWrapped("渲染分辨率独立于窗口分辨率：低于 100%% 可提升帧率，高于 100%% 进行超采样以提升画质。");

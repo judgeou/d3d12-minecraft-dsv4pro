@@ -81,12 +81,15 @@ public:
     // the window, independent of the window size.
     static constexpr float kMinRenderScale = 0.25f;
     static constexpr float kMaxRenderScale = 2.0f;
-    ComPtr<ID3D12Resource> sceneTarget;      // RGBA8 color (RTV + SRV)
-    ComPtr<ID3D12Resource> sceneDepth;       // D32 depth
-    ComPtr<ID3D12DescriptorHeap> sceneRtvHeap;  // 1 RTV
+    ComPtr<ID3D12Resource> sceneTarget;      // RGBA8 color (resolve target + SRV blit source)
+    ComPtr<ID3D12Resource> sceneMsaa;        // RGBA8 MSAA color when msaaCount > 1
+    ComPtr<ID3D12Resource> sceneDepth;       // D32 depth (matches the active color sample count)
+    ComPtr<ID3D12DescriptorHeap> sceneRtvHeap;  // 2 RTVs: [0] sceneTarget, [1] sceneMsaa
     ComPtr<ID3D12DescriptorHeap> sceneDsvHeap;  // 1 DSV
     ComPtr<ID3D12DescriptorHeap> sceneSrvHeap;  // 1 SRV (shader-visible, blit source)
     UINT sceneWidth = 0, sceneHeight = 0;
+    UINT msaaCount = 1;         // 1 = off, 2/4/8 = MSAA
+    UINT builtMsaaCount = 0;    // sample count currently baked into the scene targets
     float renderScale = 1.0f;
 
     // Portal render targets (recursive portal views). Each portal color gets a
@@ -144,6 +147,8 @@ public:
     bool Init(HWND hwnd, UINT w, UINT h, bool transparent);
     void SetOpacity(float opacity);   // 0.0 transparent .. 1.0 opaque (DirectComposition)
     void SetRenderScale(float scale); // clamp + (re)create the offscreen scene target
+    void SetMsaa(UINT count);         // clamp to a supported sample count + recreate targets
+    bool SceneMsaaEnabled() const { return sceneMsaa != nullptr; }
     void Resize(UINT w, UINT h);
     void BeginFrame();
     void EndFrame();
@@ -171,7 +176,11 @@ public:
     bool ReadBackBuffer(std::vector<uint8_t>& rgbaOut);
 
     // Descriptor handles for the offscreen scene target.
-    D3D12_CPU_DESCRIPTOR_HANDLE SceneRtvCpu() const { return sceneRtvHeap->GetCPUDescriptorHandleForHeapStart(); }
+    D3D12_CPU_DESCRIPTOR_HANDLE SceneRtvCpu() const {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = sceneRtvHeap->GetCPUDescriptorHandleForHeapStart();
+        if (sceneMsaa) h.ptr += rtvDescSize;   // slot 1 is the MSAA color target
+        return h;
+    }
     D3D12_CPU_DESCRIPTOR_HANDLE SceneDsvCpu() const { return sceneDsvHeap->GetCPUDescriptorHandleForHeapStart(); }
     D3D12_GPU_DESCRIPTOR_HANDLE SceneSrvGpu() const { return sceneSrvHeap->GetGPUDescriptorHandleForHeapStart(); }
 

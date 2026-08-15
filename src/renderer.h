@@ -117,6 +117,11 @@ public:
     ComPtr<ID3D12PipelineState> psoPortal;
     ComPtr<ID3D12PipelineState> psoPortalTex;
     ComPtr<ID3D12PipelineState> psoParticle;
+
+    // MSAA variants for the scene passes, indexed 0/1/2 -> 2x/4x/8x.
+    ComPtr<ID3D12PipelineState> psoCutoutMsaa[3], psoTranslucentMsaa[3], psoSkyMsaa[3];
+    ComPtr<ID3D12PipelineState> psoBlockOpaqueInstMsaa[3], psoBlockTranslucentInstMsaa[3];
+    ComPtr<ID3D12PipelineState> psoPortalMsaa[3], psoPortalTexMsaa[3], psoParticleMsaa[3];
     ComPtr<ID3D12RootSignature> blitRootSignature;
 
     ComPtr<ID3D12Resource> uiVB[GpuContext::kMaxFrameCount];
@@ -140,8 +145,8 @@ private:
                      const GrenadeVisualState* grenadeVis);
     void BlitScene();
     void DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId, bool gravityGun, bool portalGun);
-    void DrawGrenadeSceneElements(const SceneState& sc, const GrenadeVisualState* gv);
-    void DrawParticleCube(const float3& pos, float size, float r, float g, float b, float a);
+    void DrawGrenadeSceneElements(const SceneState& sc, const GrenadeVisualState* gv, bool msaa);
+    void DrawParticleCube(const float3& pos, float size, float r, float g, float b, float a, bool msaa);
     void DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount);
 
     // ---------- Portal recursive rendering ----------
@@ -164,12 +169,12 @@ private:
     // Draw the sky, chunk world (3 passes), and dynamic blocks for the current
     // scene, honoring the frame constants already bound. Portal openings are
     // NOT drawn here (handled separately so they can sample recursive textures).
-    void DrawWorldContents(World& world, const SceneState& sc);
+    void DrawWorldContents(World& world, const SceneState& sc, bool msaa);
 
     // Draw a single portal's elliptical opening. When `sampleTex` is true the
     // opening samples the portal's recursive view `sampleBuf` (t1/s1); otherwise
     // it falls back to the flat blue/orange tint.
-    void DrawPortalOpening(const Portal& P, int color, bool sampleTex, int sampleBuf);
+    void DrawPortalOpening(const Portal& P, int color, bool sampleTex, int sampleBuf, bool msaa);
 
     // Unit-cube mesh per block type, used to draw falling/dynamic blocks.
     GpuMesh& GetBlockMesh(uint8_t blockId);

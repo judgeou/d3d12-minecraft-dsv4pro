@@ -514,6 +514,12 @@ void App::Tick() {
             g_gpu.SetRenderScale(s);
     }
 
+    // Apply a pending MSAA change before the command list is opened.
+    if ((UINT)msaa != g_gpu.msaaCount) {
+        g_gpu.SetMsaa((UINT)msaa);
+        msaa = (int)g_gpu.msaaCount;   // may be clamped by hardware support
+    }
+
     g_gpu.BeginFrame();
     world.Update(pcx, pcz);
     physics.Step(dt);
@@ -765,7 +771,7 @@ void App::Tick() {
     GatherStats(stats, dt * 1000.0f);
     debugUI.NewFrame(dt * 1000.0f);
     if (showPerfPanel) debugUI.Draw(stats);
-    if (showSettings) debugUI.DrawSettings(renderScale, g_gravityGunOffsetX, g_gravityGunOffsetY,
+    if (showSettings) debugUI.DrawSettings(renderScale, msaa, g_gravityGunOffsetX, g_gravityGunOffsetY,
                                            g_gravityGunYaw, g_gravityGunPitch, g_gravityGunRoll,
                                            g_gravityGunHoldOffsetX, g_gravityGunHoldOffsetY,
                                            g_portalGunOffsetX, g_portalGunOffsetY,

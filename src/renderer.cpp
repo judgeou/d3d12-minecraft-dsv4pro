@@ -60,7 +60,7 @@ ComPtr<ID3D12PipelineState> MakePso(
     const D3D12_INPUT_ELEMENT_DESC* layout, UINT nLayout,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topo,
     const D3D12_BLEND_DESC& blend, bool depthWrite, D3D12_COMPARISON_FUNC depthFunc,
-    bool depthEnable = true)
+    bool depthEnable = true, UINT sampleCount = 1)
 {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
     d.pRootSignature = rs;
@@ -81,11 +81,24 @@ ComPtr<ID3D12PipelineState> MakePso(
     d.PrimitiveTopologyType = topo;
     d.NumRenderTargets = 1;
     d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    d.SampleDesc.Count = 1;
+    d.SampleDesc.Count = sampleCount;
+    d.SampleDesc.Quality = 0;
 
     ComPtr<ID3D12PipelineState> pso;
     CHECK_HR(g_gpu.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)));
     return pso;
+}
+
+// Pick the PSO whose sample count matches the currently bound scene target.
+// `base` is the 1x PSO; `msaa` is the array of 2x/4x/8x variants.
+static ID3D12PipelineState* SelectScenePso(ID3D12PipelineState* base,
+                                           ComPtr<ID3D12PipelineState>* msaa) {
+    switch (g_gpu.msaaCount) {
+        case 2: return msaa[0].Get();
+        case 4: return msaa[1].Get();
+        case 8: return msaa[2].Get();
+        default: return base;
+    }
 }
 
 D3D12_BLEND_DESC OpaqueBlend() {
@@ -372,6 +385,33 @@ void Renderer::Init() {
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     psoSky = MakePso(rs, vsSky.Get(), psSky.Get(), nullptr, 0,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS);
+
+    // MSAA variants for every PSO that draws into the main scene target.
+    // They are indexed 0/1/2 -> 2x/4x/8x and selected at draw time so the
+    // same draw code works for both MSAA and non-MSAA paths.
+    {
+        UINT msaaCounts[3] = { 2, 4, 8 };
+        for (int i = 0; i < 3; i++) {
+            UINT sc = msaaCounts[i];
+            psoCutoutMsaa[i] = MakePso(rs, vsWorld.Get(), psCutout.Get(), worldLayout, 3,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS, true, sc);
+            psoTranslucentMsaa[i] = MakePso(rs, vsWorld.Get(), psWater.Get(), worldLayout, 3,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, true, sc);
+            psoBlockOpaqueInstMsaa[i] = MakePso(rs, vsBlockInst.Get(), psWorld.Get(), blockInstLayout, 7,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS, true, sc);
+            psoBlockTranslucentInstMsaa[i] = MakePso(rs, vsBlockInst.Get(), psWater.Get(), blockInstLayout, 7,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, true, sc);
+            psoPortalMsaa[i] = MakePso(rs, vsBlock.Get(), psPortal.Get(), worldLayout, 3,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, true, sc);
+            psoPortalTexMsaa[i] = MakePso(rs, vsBlock.Get(), psPortalTex.Get(), worldLayout, 3,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, true, sc);
+            psoParticleMsaa[i] = MakePso(rs, vsBlock.Get(), psParticle.Get(), worldLayout, 3,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, true, sc);
+            psoSkyMsaa[i] = MakePso(rs, vsSky.Get(), psSky.Get(), nullptr, 0,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS, true, sc);
+        }
+    }
+
     psoUI = MakePso(rs, vsUI.Get(), psUI.Get(), uiLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, false);
 
@@ -1173,9 +1213,11 @@ void Renderer::Render(World& world, const SceneState& sc,
     // At 100% render scale the scene target has the same size as the window, so
     // render the main scene straight into the back buffer and skip the fullscreen
     // blit draw call entirely.
-    bool native = (g_gpu.sceneWidth == g_gpu.width && g_gpu.sceneHeight == g_gpu.height);
+    // With MSAA enabled the scene always renders offscreen so it can be resolved
+    // into the non-multisampled sceneTarget and then blitted to the back buffer.
+    bool native = (g_gpu.sceneWidth == g_gpu.width && g_gpu.sceneHeight == g_gpu.height) && !g_gpu.SceneMsaaEnabled();
     RenderScene(world, sc, portals, native, grenadeVis);
-    if (!native) BlitScene();   // offscreen target -> back buffer (render scale != 1)
+    if (!native) BlitScene();   // offscreen target -> resolve (if MSAA) + blit to back buffer
     DrawHeldItem(sc, held, heldBlockId, gravityGun, portalGun);   // held item / guns -> back buffer
     DrawUI(hotbarSlot, hotbar, hotbarCount);   // HUD -> back buffer (native resolution)
 }
@@ -1228,6 +1270,7 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSyste
     auto* cmd = g_gpu.cmdList.Get();
     UINT w = mainToBackBuffer ? g_gpu.width : g_gpu.sceneWidth;
     UINT h = mainToBackBuffer ? g_gpu.height : g_gpu.sceneHeight;
+    bool sceneMsaa = !mainToBackBuffer && g_gpu.SceneMsaaEnabled();
 
     D3D12_CPU_DESCRIPTOR_HANDLE rtvH, dsvH;
     D3D12_RESOURCE_BARRIER b = {};
@@ -1241,6 +1284,13 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSyste
         rtvH = g_gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
         rtvH.ptr += (SIZE_T)fi * g_gpu.rtvDescSize;
         dsvH = g_gpu.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    } else if (sceneMsaa) {
+        b.Transition.pResource = g_gpu.sceneMsaa.Get();
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        cmd->ResourceBarrier(1, &b);
+        rtvH = g_gpu.SceneRtvCpu();
+        dsvH = g_gpu.SceneDsvCpu();
     } else {
         b.Transition.pResource = g_gpu.sceneTarget.Get();
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -1269,7 +1319,7 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSyste
     cmd->ClearRenderTargetView(rtvH, clear, 0, nullptr);
     cmd->ClearDepthStencilView(dsvH, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
-    DrawWorldContents(world, sc);
+    DrawWorldContents(world, sc, sceneMsaa);
 
     // 主场景门面：采样对应门的最终层递归纹理（若可用），否则退回纯色。
     if (portals) {
@@ -1277,14 +1327,14 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSyste
             if (!portals->Active(c) || !portalVisible[c]) continue;
             int dst = (c == PC_Blue) ? PC_Orange : PC_Blue;
             bool sampleTex = haveTargets && portals->Active(dst);
-            DrawPortalOpening(portals->Get(c), c, sampleTex, finalReadBuf);
+            DrawPortalOpening(portals->Get(c), c, sampleTex, finalReadBuf, sceneMsaa);
         }
     }
 
     // Grenade trajectory preview + explosion particles (main scene only; portal
     // views keep rendering just the world).
     if (grenadeVis)
-        DrawGrenadeSceneElements(sc, grenadeVis);
+        DrawGrenadeSceneElements(sc, grenadeVis, sceneMsaa);
 }
 
 void Renderer::RenderPortalView(World& world, const SceneState& sc, int color,
@@ -1326,7 +1376,7 @@ void Renderer::RenderPortalView(World& world, const SceneState& sc, int color,
     cmd->ClearRenderTargetView(rtvH, clear, 0, nullptr);
     cmd->ClearDepthStencilView(dsvH, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
-    DrawWorldContents(world, sc);
+    DrawWorldContents(world, sc, false);
 
     // Draw THIS portal's opening inside the view (the paired exit portal was
     // clipped away as the observation window). It samples the previous layer's
@@ -1339,7 +1389,7 @@ void Renderer::RenderPortalView(World& world, const SceneState& sc, int color,
         const Portal& P = portals->Get(color);
         float radius = std::max(P.rU, P.rV);
         if (!FrustumCullsSphere(pf, P.center, radius))
-            DrawPortalOpening(portals->Get(color), color, sampleSourceBuf >= 0, sampleSourceBuf);
+            DrawPortalOpening(portals->Get(color), color, sampleSourceBuf >= 0, sampleSourceBuf, false);
     }
 
     // Portal texture RTV -> SRV for sampling by the next layer / main scene.
@@ -1348,11 +1398,11 @@ void Renderer::RenderPortalView(World& world, const SceneState& sc, int color,
     cmd->ResourceBarrier(1, &b);
 }
 
-void Renderer::DrawWorldContents(World& world, const SceneState& sc) {
+void Renderer::DrawWorldContents(World& world, const SceneState& sc, bool msaa) {
     auto* cmd = g_gpu.cmdList.Get();
 
     // Sky.
-    cmd->SetPipelineState(psoSky.Get());
+    cmd->SetPipelineState(msaa ? SelectScenePso(psoSky.Get(), psoSkyMsaa) : psoSky.Get());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmd->DrawInstanced(3, 1, 0, 0);
     stats.skyDrawCalls++;
@@ -1427,8 +1477,8 @@ void Renderer::DrawWorldContents(World& world, const SceneState& sc) {
     // cutout pixel shader is a superset of the opaque one (it only discards
     // texels with alpha < 0.5; opaque tiles are alpha=1). Their index ranges
     // are contiguous in each chunk mesh, so submit them as ONE draw call.
-    drawPass(PASS_OPAQUE, psoCutout.Get(), false);
-    drawPass(PASS_TRANSLUCENT, psoTranslucent.Get(), true);
+    drawPass(PASS_OPAQUE, msaa ? SelectScenePso(psoCutout.Get(), psoCutoutMsaa) : psoCutout.Get(), false);
+    drawPass(PASS_TRANSLUCENT, msaa ? SelectScenePso(psoTranslucent.Get(), psoTranslucentMsaa) : psoTranslucent.Get(), true);
 
     // Dynamic (falling) blocks: draw opaque ones first, then translucent ones.
     // Blocks sharing the same block type use the same mesh, so they are batched
@@ -1492,7 +1542,10 @@ void Renderer::DrawWorldContents(World& world, const SceneState& sc) {
                     UINT end = start + 1;
                     while (end < count && items[end]->blockId == items[start]->blockId) end++;
                     uint8_t blockId = items[start]->blockId;
-                    ID3D12PipelineState* pso = wantTranslucent ? psoBlockTranslucentInst.Get() : psoBlockOpaqueInst.Get();
+                    ID3D12PipelineState* pso = msaa
+                        ? (wantTranslucent ? SelectScenePso(psoBlockTranslucentInst.Get(), psoBlockTranslucentInstMsaa)
+                                           : SelectScenePso(psoBlockOpaqueInst.Get(), psoBlockOpaqueInstMsaa))
+                        : (wantTranslucent ? psoBlockTranslucentInst.Get() : psoBlockOpaqueInst.Get());
                     cmd->SetPipelineState(pso);
                     GpuMesh& m = GetBlockMesh(blockId);
                     D3D12_VERTEX_BUFFER_VIEW vbs[2] = { m.vbv, instView };
@@ -1508,7 +1561,7 @@ void Renderer::DrawWorldContents(World& world, const SceneState& sc) {
     }
 }
 
-void Renderer::DrawPortalOpening(const Portal& P, int color, bool sampleTex, int sampleBuf) {
+void Renderer::DrawPortalOpening(const Portal& P, int color, bool sampleTex, int sampleBuf, bool msaa) {
     auto* cmd = g_gpu.cmdList.Get();
     static const float kPortalTint[PC_Count][4] = {
         { 0.20f, 0.50f, 1.00f, 0.85f },   // blue
@@ -1536,10 +1589,10 @@ void Renderer::DrawPortalOpening(const Portal& P, int color, bool sampleTex, int
     cmd->SetGraphicsRoot32BitConstants(1, 20, &dc, 0);
 
     if (sampleTex) {
-        cmd->SetPipelineState(psoPortalTex.Get());
+        cmd->SetPipelineState(msaa ? SelectScenePso(psoPortalTex.Get(), psoPortalTexMsaa) : psoPortalTex.Get());
         cmd->SetGraphicsRootDescriptorTable(3, g_gpu.PortalSrvGpu(color, sampleBuf));
     } else {
-        cmd->SetPipelineState(psoPortal.Get());
+        cmd->SetPipelineState(msaa ? SelectScenePso(psoPortal.Get(), psoPortalMsaa) : psoPortal.Get());
     }
 
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1554,8 +1607,39 @@ void Renderer::BlitScene() {
     auto* cmd = g_gpu.cmdList.Get();
     int fi = g_gpu.frameIndex;
 
-    // Scene target: RTV -> SRV (blit source).
-    {
+    if (g_gpu.SceneMsaaEnabled()) {
+        // Resolve the MSAA scene target into the non-MSAA sceneTarget, then
+        // sample sceneTarget as usual in the fullscreen blit below.
+        {
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = g_gpu.sceneMsaa.Get();
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+            cmd->ResourceBarrier(1, &b);
+        }
+        {
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = g_gpu.sceneTarget.Get();
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_RESOLVE_DEST;
+            cmd->ResourceBarrier(1, &b);
+        }
+
+        cmd->ResolveSubresource(g_gpu.sceneTarget.Get(), 0, g_gpu.sceneMsaa.Get(), 0,
+                                DXGI_FORMAT_R8G8B8A8_UNORM);
+
+        {
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = g_gpu.sceneTarget.Get();
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_RESOLVE_DEST;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            cmd->ResourceBarrier(1, &b);
+        }
+    } else {
+        // Scene target: RTV -> SRV (blit source).
         D3D12_RESOURCE_BARRIER b = {};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = g_gpu.sceneTarget.Get();
@@ -1610,7 +1694,7 @@ void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held,
     // through the standard held-block path (atlas t0 / nearest sampler).
     bool gltfGun = gravityGun && !gravityGunCpuVerts.empty();
     bool gltfPortalGun = portalGun && portalGunGltfValid && !portalGunCpuVerts.empty();
-    bool native = (g_gpu.sceneWidth == g_gpu.width && g_gpu.sceneHeight == g_gpu.height);
+    bool native = (g_gpu.sceneWidth == g_gpu.width && g_gpu.sceneHeight == g_gpu.height) && !g_gpu.SceneMsaaEnabled();
 
     // All held items (blocks, plants, guns) are first-person viewmodels now:
     // full-screen viewport, no scissor box, no bottom-right HUD square.
@@ -1718,26 +1802,26 @@ void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held,
     }
 }
 
-void Renderer::DrawGrenadeSceneElements(const SceneState& sc, const GrenadeVisualState* gv) {
+void Renderer::DrawGrenadeSceneElements(const SceneState& sc, const GrenadeVisualState* gv, bool msaa) {
     if (!gv) return;
 
     // Trajectory preview: small translucent white cubes along the predicted
     // flight path.
     for (const float3& p : gv->trajectory)
-        DrawParticleCube(p, 0.07f, 1.0f, 1.0f, 1.0f, 0.35f);
+        DrawParticleCube(p, 0.07f, 1.0f, 1.0f, 1.0f, 0.35f, msaa);
 
     // Explosion-position flashes: a hot core plus an expanding glow, so the
     // blast lights up at the detonation point instead of the whole screen.
     for (const FlashRender& fr : gv->flashes) {
-        DrawParticleCube(fr.pos, fr.size, fr.r, fr.g, fr.b, fr.a);
+        DrawParticleCube(fr.pos, fr.size, fr.r, fr.g, fr.b, fr.a, msaa);
     }
 
     // Explosion fire/smoke particles.
     for (const ParticleRender& pr : gv->particles)
-        DrawParticleCube(pr.pos, pr.size, pr.r, pr.g, pr.b, pr.a);
+        DrawParticleCube(pr.pos, pr.size, pr.r, pr.g, pr.b, pr.a, msaa);
 }
 
-void Renderer::DrawParticleCube(const float3& pos, float size, float r, float g, float b, float a) {
+void Renderer::DrawParticleCube(const float3& pos, float size, float r, float g, float b, float a, bool msaa) {
     auto* cmd = g_gpu.cmdList.Get();
 
     DrawConstants dc = {};
@@ -1754,7 +1838,7 @@ void Renderer::DrawParticleCube(const float3& pos, float size, float r, float g,
     dc.rotCol2[0] = 0.0f; dc.rotCol2[1] = 0.0f; dc.rotCol2[2] = size; dc.rotCol2[3] = 0.0f;
     cmd->SetGraphicsRoot32BitConstants(1, 20, &dc, 0);
 
-    cmd->SetPipelineState(psoParticle.Get());
+    cmd->SetPipelineState(msaa ? SelectScenePso(psoParticle.Get(), psoParticleMsaa) : psoParticle.Get());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     // Any unit cube works: PSMain_Particle ignores the atlas texture.

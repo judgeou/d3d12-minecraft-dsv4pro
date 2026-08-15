@@ -72,7 +72,7 @@ public:
     // gravityGunHoldOffsetX/Y edit the held-block position while grabbed.
     // portalGun* edit the portal-gun model position/orientation/scale.
     // heldBlock* edit the normal held block/plant viewmodel.
-    void DrawSettings(float& renderScale, float& gravityGunOffsetX, float& gravityGunOffsetY,
+    void DrawSettings(float& renderScale, int& msaa, float& gravityGunOffsetX, float& gravityGunOffsetY,
                       float& gravityGunYaw, float& gravityGunPitch, float& gravityGunRoll,
                       float& gravityGunHoldOffsetX, float& gravityGunHoldOffsetY,
                       float& portalGunOffsetX, float& portalGunOffsetY,

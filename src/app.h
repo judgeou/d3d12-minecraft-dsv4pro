@@ -134,6 +134,7 @@ private:
     WINDOWPLACEMENT windowedPlacement{};
     LONG_PTR windowedStyle = 0;
     float renderScale = 1.0f;  // 0.25 .. 2.0 of the window resolution
+    int msaa = 1;              // 1 = off, 2/4/8 = MSAA (F1 settings)
 
     LARGE_INTEGER perfFreq{}, lastTime{};
 };

@@ -5,6 +5,9 @@
 
 static App* s_app = nullptr;
 
+// 右下角手持模型预览的全局缩放，改这里即可让手持模型变大/变小。
+float g_heldItemScale = 0.85f;
+
 bool App::Init(HINSTANCE hInst, int nCmdShow, int width_, int height_,
                bool screenshotMode_, const char* screenshotPath_, uint32_t seed,
                float opacity, float renderScale_, bool selftestMode_,
@@ -258,7 +261,7 @@ void App::ComputeHeldTransform(HeldItemTransform& out, float dt, uint8_t heldBlo
     float ease = p * p * (3.0f - 2.0f * p);
     off.y += -(1.0f - ease) * 0.20f + sinf(p * (float)M_PI) * 0.05f;
 
-    float scale = 0.69f * (1.0f + breathe * 0.012f * breatheAmt);
+    float scale = g_heldItemScale * (1.0f + breathe * 0.012f * breatheAmt);
 
     mat4 Rhold = cross ? mat4::Identity()
                        : MatMul(RotateXMat(basePitch), MatMul(RotateYMat(baseYaw), RotateZMat(baseRoll)));
@@ -285,9 +288,9 @@ float3 App::HeldModelWorldPos(const HeldItemTransform& held) const {
 
     float W = (float)width, H = (float)height;
     float S = std::min(W, H) * 0.28f;
-    float margin = 8.0f;
-    float vx = W - S - margin;
-    float vy = H - S - margin;
+    // Flush with the bottom-right screen edge (no margin).
+    float vx = W - S;
+    float vy = H - S;
     float screenX = vx + (ndcX * 0.5f + 0.5f) * S;
     float screenY = vy + (0.5f - ndcY * 0.5f) * S;
 

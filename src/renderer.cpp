@@ -1214,11 +1214,10 @@ void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held,
     auto* cmd = g_gpu.cmdList.Get();
     float W = (float)g_gpu.width, H = (float)g_gpu.height;
 
-    // Bottom-right square viewport.
+    // Bottom-right square viewport, flush with the screen edge (no margin).
     float S = std::min(W, H) * 0.28f;
-    float margin = 8.0f;
-    float vx = W - S - margin;
-    float vy = H - S - margin;
+    float vx = W - S;
+    float vy = H - S;
     D3D12_VIEWPORT vp = { vx, vy, S, S, 0.0f, 1.0f };
     D3D12_RECT sr = { (LONG)vx, (LONG)vy, (LONG)(vx + S), (LONG)(vy + S) };
     cmd->RSSetViewports(1, &vp);

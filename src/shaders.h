@@ -51,16 +51,26 @@ float3 PlayerLight(float3 worldPos) {
     return playerLight.rgb * (atten * night);
 }
 
+// Tree blocks are their own light sources at night. The emissive value is
+// baked into the vertex: 1.0 on log/leaves surfaces and a distance falloff
+// on nearby blocks, so every tree glows and lights the ground around it.
+float TreeLight(float emissive) {
+    float night = saturate(1.0 - misc.w);          // 0 in full day, 1 at night
+    return emissive * night;
+}
+
 // ---------------- World (opaque / cutout) ----------------
 struct VSIn {
     float3 pos : POSITION;
     float2 uv  : TEXCOORD;
     float  bright : COLOR;
+    float  emissive : COLOR1;
 };
 struct PSIn {
     float4 pos : SV_POSITION;
     float2 uv  : TEXCOORD;
     float  bright : COLOR;
+    float  emissive : COLOR1;
     float3 worldPos : TEXCOORD1;
 };
 
@@ -69,6 +79,7 @@ PSIn VSMain_World(VSIn i) {
     o.pos = mul(viewProj, float4(i.pos, 1.0));
     o.uv = i.uv;
     o.bright = i.bright;
+    o.emissive = i.emissive;
     o.worldPos = i.pos;
     return o;
 }
@@ -86,6 +97,7 @@ PSIn VSMain_Block(VSIn i) {
     o.pos = mul(viewProj, float4(worldPos, 1.0));
     o.uv = i.uv;
     o.bright = i.bright;
+    o.emissive = i.emissive;
     o.worldPos = worldPos;
     return o;
 }
@@ -97,6 +109,7 @@ struct VSInBlockInst {
     float3 pos : POSITION;
     float2 uv  : TEXCOORD0;
     float  bright : COLOR0;
+    float  emissive : COLOR1;
     float4 instFlags : TEXCOORD1;
     float4 instRot0  : TEXCOORD2;
     float4 instRot1  : TEXCOORD3;
@@ -112,6 +125,7 @@ PSIn VSMain_BlockInst(VSInBlockInst i) {
     o.pos = mul(viewProj, float4(worldPos, 1.0));
     o.uv = i.uv;
     o.bright = i.bright;
+    o.emissive = i.emissive;
     o.worldPos = worldPos;
     return o;
 }
@@ -122,7 +136,8 @@ float4 PSMain_World(PSIn i) : SV_TARGET {
     float dist = distance(i.worldPos, fogOrigin.xyz);
     float fog = saturate((dist - misc.x) / max(1e-4, (misc.y - misc.x)));
     float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
-    float3 lit = c.rgb * i.bright * light;
+    float3 treeGlow = float3(0.60f, 1.0f, 0.38f) * TreeLight(i.emissive);
+    float3 lit = c.rgb * i.bright * light + c.rgb * treeGlow;
     float3 col = lerp(lit, fogColor.rgb, fog);
     return float4(col, 1.0);
 }
@@ -135,7 +150,8 @@ float4 PSMain_Cutout(PSIn i) : SV_TARGET {
     float dist = distance(i.worldPos, fogOrigin.xyz);
     float fog = saturate((dist - misc.x) / max(1e-4, (misc.y - misc.x)));
     float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
-    float3 lit = c.rgb * i.bright * light;
+    float3 treeGlow = float3(0.60f, 1.0f, 0.38f) * TreeLight(i.emissive);
+    float3 lit = c.rgb * i.bright * light + c.rgb * treeGlow;
     float3 col = lerp(lit, fogColor.rgb, fog);
     return float4(col, 1.0);
 }
@@ -147,7 +163,8 @@ float4 PSMain_Water(PSIn i) : SV_TARGET {
     float dist = distance(i.worldPos, fogOrigin.xyz);
     float fog = saturate((dist - misc.x) / max(1e-4, (misc.y - misc.x)));
     float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
-    float3 lit = c.rgb * i.bright * light;
+    float3 treeGlow = float3(0.60f, 1.0f, 0.38f) * TreeLight(i.emissive);
+    float3 lit = c.rgb * i.bright * light + c.rgb * treeGlow;
     float3 col = lerp(lit, fogColor.rgb, fog);
     return float4(col, c.a / 255.0);
 }
@@ -189,6 +206,7 @@ PSIn VSMain_Held(VSIn i) {
     o.pos = mul(viewProj, float4(i.pos, 1.0));
     o.uv = i.uv;
     o.bright = i.bright;
+    o.emissive = i.emissive;
     o.worldPos = i.pos;
     return o;
 }

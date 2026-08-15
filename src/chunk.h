@@ -13,6 +13,7 @@ struct WorldVertex {
     float x, y, z;
     float u, v;
     float bright;
+    float emissive;   // baked tree-light / self-glow (0 = none)
 };
 
 // Pass indices into a chunk's index buffer.

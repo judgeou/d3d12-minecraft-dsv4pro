@@ -316,6 +316,59 @@ void World::BuildChunkMesh(Chunk& c) {
     std::vector<uint32_t> idx[PASS_COUNT];
     verts.reserve(4096);
 
+    // Bake a night-time tree-light field into the vertex emissive channel.
+    // Log/leaves cells glow at full strength and surrounding cells receive a
+    // smooth falloff, so every tree becomes a small light source at night.
+    constexpr int kTreeLightR = 6;
+    const int baseX = c.cx * CHUNK_X;
+    const int baseZ = c.cz * CHUNK_Z;
+    const int GW = CHUNK_X + 2 * kTreeLightR;
+    const int GD = CHUNK_Z + 2 * kTreeLightR;
+    const int GH = CHUNK_H;
+    std::vector<float> treeGlow((size_t)GH * GD * GW, 0.0f);
+
+    auto paintTreeLight = [&](int tx, int ty, int tz) {
+        for (int dy = -kTreeLightR; dy <= kTreeLightR; dy++) {
+            int y = ty + dy;
+            if (y < 0 || y >= GH) continue;
+            for (int dz = -kTreeLightR; dz <= kTreeLightR; dz++) {
+                int z = tz + dz;
+                int zl = z - baseZ + kTreeLightR;
+                if (zl < 0 || zl >= GD) continue;
+                for (int dx = -kTreeLightR; dx <= kTreeLightR; dx++) {
+                    int x = tx + dx;
+                    int xl = x - baseX + kTreeLightR;
+                    if (xl < 0 || xl >= GW) continue;
+                    float d2 = (float)(dx * dx + dy * dy + dz * dz);
+                    float r2 = (float)(kTreeLightR * kTreeLightR);
+                    if (d2 > r2) continue;
+                    float a = 1.0f - sqrtf(d2) / (float)kTreeLightR;
+                    a *= a;
+                    float& g = treeGlow[((size_t)y * GD + zl) * GW + xl];
+                    if (a > g) g = a;
+                }
+            }
+        }
+    };
+
+    for (int y = 0; y < GH; y++) {
+        for (int z = baseZ - kTreeLightR; z < baseZ + CHUNK_Z + kTreeLightR; z++) {
+            for (int x = baseX - kTreeLightR; x < baseX + CHUNK_X + kTreeLightR; x++) {
+                uint8_t b = GetBlock(x, y, z);
+                if (b == B_LogOak || b == B_LeavesOak)
+                    paintTreeLight(x, y, z);
+            }
+        }
+    }
+
+    auto glowAt = [&](int px, int py, int pz) -> float {
+        int xl = px - baseX + kTreeLightR;
+        int yl = py;
+        int zl = pz - baseZ + kTreeLightR;
+        if (xl < 0 || xl >= GW || yl < 0 || yl >= GH || zl < 0 || zl >= GD) return 0.0f;
+        return treeGlow[((size_t)yl * GD + zl) * GW + xl];
+    };
+
     auto tileUV = [](int tile, float& u0, float& v0, float& u1, float& v1) {
         g_atlas.TileUV(tile, u0, v0, u1, v1);
     };
@@ -338,6 +391,7 @@ void World::BuildChunkMesh(Chunk& c) {
             int cc = IsOpaqueBlock(GetBlock(px + fc.c[0],  py + fc.c[1],  pz + fc.c[2])) ? 1 : 0;
             int level = (s1 && s2) ? 0 : (3 - s1 - s2 - cc);
             wv.bright = fd.shade * kAoTable[level];
+            wv.emissive = glowAt(px, py, pz);
             verts.push_back(wv);
         }
         idx[pass].push_back(base + 0);
@@ -357,15 +411,16 @@ void World::BuildChunkMesh(Chunk& c) {
         float z0 = pz, z1 = pz + 1.0f;
         WorldVertex q[8];
         // Quad 1 (diagonal \ when seen from above)
-        q[0] = { x0, y0, z0, u0, v1, 1.0f };
-        q[1] = { x1, y0, z1, u1, v1, 1.0f };
-        q[2] = { x1, y1, z1, u1, v0, 1.0f };
-        q[3] = { x0, y1, z0, u0, v0, 1.0f };
+        float e = glowAt(px, py, pz);
+        q[0] = { x0, y0, z0, u0, v1, 1.0f, e };
+        q[1] = { x1, y0, z1, u1, v1, 1.0f, e };
+        q[2] = { x1, y1, z1, u1, v0, 1.0f, e };
+        q[3] = { x0, y1, z0, u0, v0, 1.0f, e };
         // Quad 2 (diagonal /)
-        q[4] = { x0, y0, z1, u1, v1, 0.9f };
-        q[5] = { x1, y0, z0, u0, v1, 0.9f };
-        q[6] = { x1, y1, z0, u0, v0, 0.9f };
-        q[7] = { x0, y1, z1, u1, v0, 0.9f };
+        q[4] = { x0, y0, z1, u1, v1, 0.9f, e };
+        q[5] = { x1, y0, z0, u0, v1, 0.9f, e };
+        q[6] = { x1, y1, z0, u0, v0, 0.9f, e };
+        q[7] = { x0, y1, z1, u1, v0, 0.9f, e };
         uint32_t base = (uint32_t)verts.size();
         for (int k = 0; k < 8; k++) verts.push_back(q[k]);
         idx[PASS_CUTOUT].push_back(base + 0);

@@ -315,6 +315,7 @@ void Renderer::Init() {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "COLOR", 0, DXGI_FORMAT_R32_FLOAT, 0, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "COLOR", 1, DXGI_FORMAT_R32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
     };
     D3D12_INPUT_ELEMENT_DESC heldColorLayout[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -331,41 +332,42 @@ void Renderer::Init() {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "COLOR", 0, DXGI_FORMAT_R32_FLOAT, 0, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "COLOR", 1, DXGI_FORMAT_R32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
         { "TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 16, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
         { "TEXCOORD", 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 32, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
         { "TEXCOORD", 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 48, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
     };
 
-    psoOpaque = MakePso(rs, vsWorld.Get(), psWorld.Get(), worldLayout, 3,
+    psoOpaque = MakePso(rs, vsWorld.Get(), psWorld.Get(), worldLayout, 4,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
-    psoCutout = MakePso(rs, vsWorld.Get(), psCutout.Get(), worldLayout, 3,
+    psoCutout = MakePso(rs, vsWorld.Get(), psCutout.Get(), worldLayout, 4,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
-    psoTranslucent = MakePso(rs, vsWorld.Get(), psWater.Get(), worldLayout, 3,
+    psoTranslucent = MakePso(rs, vsWorld.Get(), psWater.Get(), worldLayout, 4,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     // Dynamic (falling) blocks: same pixel shaders, but the vertex shader
     // translates a centered unit cube by flags.xyz (the body position).
-    psoBlockOpaque = MakePso(rs, vsBlock.Get(), psWorld.Get(), worldLayout, 3,
+    psoBlockOpaque = MakePso(rs, vsBlock.Get(), psWorld.Get(), worldLayout, 4,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
-    psoBlockTranslucent = MakePso(rs, vsBlock.Get(), psWater.Get(), worldLayout, 3,
+    psoBlockTranslucent = MakePso(rs, vsBlock.Get(), psWater.Get(), worldLayout, 4,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     // Instanced dynamic-block PSOs: one draw call per block type per pass.
-    psoBlockOpaqueInst = MakePso(rs, vsBlockInst.Get(), psWorld.Get(), blockInstLayout, 7,
+    psoBlockOpaqueInst = MakePso(rs, vsBlockInst.Get(), psWorld.Get(), blockInstLayout, 8,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
-    psoBlockTranslucentInst = MakePso(rs, vsBlockInst.Get(), psWater.Get(), blockInstLayout, 7,
+    psoBlockTranslucentInst = MakePso(rs, vsBlockInst.Get(), psWater.Get(), blockInstLayout, 8,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     // Held-item viewmodel: same layout, but the vertex shader bakes the model
     // matrix into viewProj (view = identity) for the first-person viewmodel pass.
-    psoHeldOpaque = MakePso(rs, vsHeld.Get(), psHeld.Get(), worldLayout, 3,
+    psoHeldOpaque = MakePso(rs, vsHeld.Get(), psHeld.Get(), worldLayout, 4,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
-    psoHeldCutout = MakePso(rs, vsHeld.Get(), psHeldCutout.Get(), worldLayout, 3,
+    psoHeldCutout = MakePso(rs, vsHeld.Get(), psHeldCutout.Get(), worldLayout, 4,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
-    psoHeldTranslucent = MakePso(rs, vsHeld.Get(), psHeldTrans.Get(), worldLayout, 3,
+    psoHeldTranslucent = MakePso(rs, vsHeld.Get(), psHeldTrans.Get(), worldLayout, 4,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     // Gravity gun: the held-item vertex shader (identity view, camera-space model)
     // but a dedicated pixel shader that samples the glTF base-color + emissive
     // textures through the linear clamp sampler.
-    psoGravityGun = MakePso(rs, vsHeld.Get(), psGravityGun.Get(), worldLayout, 3,
+    psoGravityGun = MakePso(rs, vsHeld.Get(), psGravityGun.Get(), worldLayout, 4,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
     // Portal gun GLB: per-vertex colored mesh, split into opaque and
     // alpha-blended (glass) draws.
@@ -375,13 +377,13 @@ void Renderer::Init() {
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     // Portal openings: world-space quads drawn translucent (no depth write), the
     // vertex shader places them via flags.xyz + rotation (same path as blocks).
-    psoPortal = MakePso(rs, vsBlock.Get(), psPortal.Get(), worldLayout, 3,
+    psoPortal = MakePso(rs, vsBlock.Get(), psPortal.Get(), worldLayout, 4,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     // Portal opening that displays the paired portal's view (recursive texture).
-    psoPortalTex = MakePso(rs, vsBlock.Get(), psPortalTex.Get(), worldLayout, 3,
+    psoPortalTex = MakePso(rs, vsBlock.Get(), psPortalTex.Get(), worldLayout, 4,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     // Solid-color small cubes for the grenade trajectory and explosion particles.
-    psoParticle = MakePso(rs, vsBlock.Get(), psParticle.Get(), worldLayout, 3,
+    psoParticle = MakePso(rs, vsBlock.Get(), psParticle.Get(), worldLayout, 4,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     psoSky = MakePso(rs, vsSky.Get(), psSky.Get(), nullptr, 0,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS);
@@ -393,19 +395,19 @@ void Renderer::Init() {
         UINT msaaCounts[3] = { 2, 4, 8 };
         for (int i = 0; i < 3; i++) {
             UINT sc = msaaCounts[i];
-            psoCutoutMsaa[i] = MakePso(rs, vsWorld.Get(), psCutout.Get(), worldLayout, 3,
+            psoCutoutMsaa[i] = MakePso(rs, vsWorld.Get(), psCutout.Get(), worldLayout, 4,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS, true, sc);
-            psoTranslucentMsaa[i] = MakePso(rs, vsWorld.Get(), psWater.Get(), worldLayout, 3,
+            psoTranslucentMsaa[i] = MakePso(rs, vsWorld.Get(), psWater.Get(), worldLayout, 4,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, true, sc);
-            psoBlockOpaqueInstMsaa[i] = MakePso(rs, vsBlockInst.Get(), psWorld.Get(), blockInstLayout, 7,
+            psoBlockOpaqueInstMsaa[i] = MakePso(rs, vsBlockInst.Get(), psWorld.Get(), blockInstLayout, 8,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS, true, sc);
-            psoBlockTranslucentInstMsaa[i] = MakePso(rs, vsBlockInst.Get(), psWater.Get(), blockInstLayout, 7,
+            psoBlockTranslucentInstMsaa[i] = MakePso(rs, vsBlockInst.Get(), psWater.Get(), blockInstLayout, 8,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, true, sc);
-            psoPortalMsaa[i] = MakePso(rs, vsBlock.Get(), psPortal.Get(), worldLayout, 3,
+            psoPortalMsaa[i] = MakePso(rs, vsBlock.Get(), psPortal.Get(), worldLayout, 4,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, true, sc);
-            psoPortalTexMsaa[i] = MakePso(rs, vsBlock.Get(), psPortalTex.Get(), worldLayout, 3,
+            psoPortalTexMsaa[i] = MakePso(rs, vsBlock.Get(), psPortalTex.Get(), worldLayout, 4,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, true, sc);
-            psoParticleMsaa[i] = MakePso(rs, vsBlock.Get(), psParticle.Get(), worldLayout, 3,
+            psoParticleMsaa[i] = MakePso(rs, vsBlock.Get(), psParticle.Get(), worldLayout, 4,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, true, sc);
             psoSkyMsaa[i] = MakePso(rs, vsSky.Get(), psSky.Get(), nullptr, 0,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS, true, sc);
@@ -618,6 +620,7 @@ GpuMesh& Renderer::GetBlockMesh(uint8_t blockId) {
             wv.u = uv[k][0];
             wv.v = uv[k][1];
             wv.bright = 1.0f;
+            wv.emissive = (blockId == B_LogOak || blockId == B_LeavesOak) ? 1.0f : 0.0f;
             verts.push_back(wv);
         }
         idx.push_back(base + 0);
@@ -660,6 +663,7 @@ GpuMesh& Renderer::GetHeldCubeMesh(uint8_t blockId) {
             wv.u = uv[k][0];
             wv.v = uv[k][1];
             wv.bright = kFaceShade[f];
+            wv.emissive = 0.0f;
             verts.push_back(wv);
         }
         idx.push_back(base + 0);
@@ -689,15 +693,15 @@ GpuMesh& Renderer::GetHeldCrossMesh(uint8_t blockId) {
     // centered on the origin and billboard-facing the camera (+Z).
     WorldVertex q[8];
     // Quad 1 (diagonal \ when seen from above).
-    q[0] = { -0.5f, -0.5f, -0.5f, u0, v1, 1.0f };
-    q[1] = {  0.5f, -0.5f,  0.5f, u1, v1, 1.0f };
-    q[2] = {  0.5f,  0.5f,  0.5f, u1, v0, 1.0f };
-    q[3] = { -0.5f,  0.5f, -0.5f, u0, v0, 1.0f };
+    q[0] = { -0.5f, -0.5f, -0.5f, u0, v1, 1.0f, 0.0f };
+    q[1] = {  0.5f, -0.5f,  0.5f, u1, v1, 1.0f, 0.0f };
+    q[2] = {  0.5f,  0.5f,  0.5f, u1, v0, 1.0f, 0.0f };
+    q[3] = { -0.5f,  0.5f, -0.5f, u0, v0, 1.0f, 0.0f };
     // Quad 2 (diagonal /).
-    q[4] = { -0.5f, -0.5f,  0.5f, u1, v1, 0.9f };
-    q[5] = {  0.5f, -0.5f, -0.5f, u0, v1, 0.9f };
-    q[6] = {  0.5f,  0.5f, -0.5f, u0, v0, 0.9f };
-    q[7] = { -0.5f,  0.5f,  0.5f, u1, v0, 0.9f };
+    q[4] = { -0.5f, -0.5f,  0.5f, u1, v1, 0.9f, 0.0f };
+    q[5] = {  0.5f, -0.5f, -0.5f, u0, v1, 0.9f, 0.0f };
+    q[6] = {  0.5f,  0.5f, -0.5f, u0, v0, 0.9f, 0.0f };
+    q[7] = { -0.5f,  0.5f,  0.5f, u1, v0, 0.9f, 0.0f };
 
     std::vector<WorldVertex> verts(q, q + 8);
     uint32_t idx[12] = {
@@ -807,7 +811,7 @@ void Renderer::LoadGravityGunAssets() {
                              (rpos[i].y - center.y) * invMaxSpan,
                              (rpos[i].z - center.z) * invMaxSpan };
                 float ndl = std::max(0.0f, Dot(rnrm[i], heroLight));
-                gravityGunCpuVerts[i] = { p.x, p.y, p.z, uvs[i].x, uvs[i].y, 0.35f + 0.65f * ndl };
+                gravityGunCpuVerts[i] = { p.x, p.y, p.z, uvs[i].x, uvs[i].y, 0.35f + 0.65f * ndl, 0.0f };
             }
             gravityGunCpuIdx = std::move(indices);
             LogError("Gravity-gun GLB loaded: %zu vertices, %zu indices, span %.2f",
@@ -1089,11 +1093,11 @@ GpuMesh& Renderer::GetPortalQuadMesh() {
     verts.reserve(N + 1);
     idx.reserve(N * 3);
 
-    verts.push_back({ 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, 1.0f });
+    verts.push_back({ 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, 1.0f, 0.0f });
     for (int i = 0; i <= N; i++) {
         float a = (float)i / (float)N * 2.0f * (float)M_PI;
         float ca = cosf(a), sa = sinf(a);
-        verts.push_back({ ca, sa, 0.0f, ca * 0.5f + 0.5f, 0.5f - sa * 0.5f, 1.0f });
+        verts.push_back({ ca, sa, 0.0f, ca * 0.5f + 0.5f, 0.5f - sa * 0.5f, 1.0f, 0.0f });
     }
     for (int i = 0; i < N; i++) {
         idx.push_back(0);

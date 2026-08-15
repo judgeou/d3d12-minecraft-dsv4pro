@@ -430,6 +430,35 @@ void PhysicsWorld::EndHold(int index, const b3Vec3& launchVel) {
     b3Body_SetAwake(body, true);
 }
 
+void PhysicsWorld::LaunchDynamic(int index, const b3Vec3& vel) {
+    if (!initialized) return;
+    if (index < 0 || index >= (int)dynamics.size()) return;
+    b3BodyId body = dynamics[index].body;
+    if (!b3Body_IsValid(body)) return;
+
+    b3Body_SetType(body, b3_dynamicBody);
+    b3Body_SetLinearVelocity(body, vel);
+
+    float speed = sqrtf(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
+    if (speed > 1.0f) {
+        // Fast launch: unlock rotation and add a tumbling spin, matching the
+        // held-block "shoot" behavior in EndHold.
+        b3MotionLocks locks = { false, false, false, false, false, false };
+        b3Body_SetMotionLocks(body, locks);
+        float mag = speed * 3.0f;
+        b3Vec3 axis = { vel.y - vel.z, vel.z - vel.x, vel.x - vel.y };
+        float alen = sqrtf(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
+        if (alen < 1e-3f) axis = b3Vec3{ 1.0f, 0.0f, 0.0f };
+        else { axis.x /= alen; axis.y /= alen; axis.z /= alen; }
+        b3Body_SetAngularVelocity(body, b3Vec3{ axis.x * mag, axis.y * mag, axis.z * mag });
+    } else {
+        b3MotionLocks locks = { false, false, false, false, false, false };
+        b3Body_SetMotionLocks(body, locks);
+        b3Body_SetAngularVelocity(body, b3Vec3_zero);
+    }
+    b3Body_SetAwake(body, true);
+}
+
 void PhysicsWorld::GatherDynamicBlocks(std::vector<DynamicBlockRender>& out) const {
     out.clear();
     out.reserve(dynamics.size());

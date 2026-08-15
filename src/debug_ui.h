@@ -63,7 +63,20 @@ public:
     void Draw(const DebugStats& stats);
     // Build the game settings window (call between NewFrame() and Render()).
     // renderScale is edited in place (0.25 .. 2.0 of the window resolution).
-    void DrawSettings(float& renderScale);
+    // gravityGunOffsetX/Y edit the full-screen gravity-gun viewmodel position;
+    // gravityGunYaw/Pitch/Roll edit its orientation (degrees).
+    // gravityGunHoldOffsetX/Y edit the held-block position while grabbed.
+    // portalGun* edit the portal-gun model position/orientation/scale.
+    // heldBlock* edit the normal held block/plant viewmodel.
+    void DrawSettings(float& renderScale, float& gravityGunOffsetX, float& gravityGunOffsetY,
+                      float& gravityGunYaw, float& gravityGunPitch, float& gravityGunRoll,
+                      float& gravityGunHoldOffsetX, float& gravityGunHoldOffsetY,
+                      float& portalGunOffsetX, float& portalGunOffsetY,
+                      float& portalGunYaw, float& portalGunPitch, float& portalGunRoll,
+                      float& portalGunScale,
+                      float& heldBlockOffsetX, float& heldBlockOffsetY,
+                      float& heldBlockYaw, float& heldBlockPitch, float& heldBlockRoll,
+                      float& heldBlockScale);
     // End the ImGui frame and render it on top of the scene.
     void Render();
 

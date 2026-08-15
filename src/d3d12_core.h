@@ -96,6 +96,10 @@ public:
     // `SetDescriptorHeaps` can bind both the atlas (t0) and a portal texture (t1).
     static constexpr int kPortalColors = 2;
     static constexpr int kPortalBuffers = 2;   // ping-pong read/write
+    // Slots reserved in the shared srvHeap for the gravity-gun model textures
+    // (base color + emissive). They live after the atlas and portal SRVs.
+    static constexpr int kModelTextureSlots = 2;
+    static constexpr int kModelTextureSrvBase = 1 + kPortalColors * kPortalBuffers;
     ComPtr<ID3D12Resource> portalTarget[kPortalColors][kPortalBuffers];
     ComPtr<ID3D12Resource> portalDepth[kPortalColors][kPortalBuffers];
     ComPtr<ID3D12DescriptorHeap> portalRtvHeap;  // kPortalColors * kPortalBuffers RTVs
@@ -189,6 +193,18 @@ public:
     D3D12_GPU_DESCRIPTOR_HANDLE PortalSrvGpu(int color, int buf) const {
         D3D12_GPU_DESCRIPTOR_HANDLE h = srvHeap->GetGPUDescriptorHandleForHeapStart();
         h.ptr += (SIZE_T)(1 + color * kPortalBuffers + buf) * cbvSrvUavDescSize;
+        return h;
+    }
+    // Generic handles into the shared shader-visible SRV heap (slot 0 = atlas,
+    // slots 1..4 = portal ping-pong SRVs, slots 5..6 = held-gun model textures).
+    D3D12_CPU_DESCRIPTOR_HANDLE SrvCpu(int slot) const {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += (SIZE_T)slot * cbvSrvUavDescSize;
+        return h;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE SrvGpu(int slot) const {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = srvHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += (SIZE_T)slot * cbvSrvUavDescSize;
         return h;
     }
 

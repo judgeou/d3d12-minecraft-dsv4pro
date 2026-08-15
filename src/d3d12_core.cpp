@@ -148,7 +148,8 @@ bool GpuContext::Init(HWND hwnd_, UINT w, UINT h, bool transparent) {
     CHECK_HR(device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)));
 
     D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
-    srvHeapDesc.NumDescriptors = 1 + GpuContext::kPortalColors * GpuContext::kPortalBuffers;   // atlas + portal textures
+    srvHeapDesc.NumDescriptors = 1 + GpuContext::kPortalColors * GpuContext::kPortalBuffers
+                              + GpuContext::kModelTextureSlots;   // atlas + portal textures + held-gun model textures
     srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     CHECK_HR(device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)));

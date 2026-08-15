@@ -231,7 +231,15 @@ void DebugUI::Draw(const DebugStats& s) {
     ImGui::End();
 }
 
-void DebugUI::DrawSettings(float& renderScale) {
+void DebugUI::DrawSettings(float& renderScale, float& gravityGunOffsetX, float& gravityGunOffsetY,
+                           float& gravityGunYaw, float& gravityGunPitch, float& gravityGunRoll,
+                           float& gravityGunHoldOffsetX, float& gravityGunHoldOffsetY,
+                           float& portalGunOffsetX, float& portalGunOffsetY,
+                           float& portalGunYaw, float& portalGunPitch, float& portalGunRoll,
+                           float& portalGunScale,
+                           float& heldBlockOffsetX, float& heldBlockOffsetY,
+                           float& heldBlockYaw, float& heldBlockPitch, float& heldBlockRoll,
+                           float& heldBlockScale) {
     if (!initialized) return;
 
     ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_FirstUseEver);
@@ -261,6 +269,67 @@ void DebugUI::DrawSettings(float& renderScale) {
 
     ImGui::Separator();
     ImGui::TextWrapped("渲染分辨率独立于窗口分辨率：低于 100%% 可提升帧率，高于 100%% 进行超采样以提升画质。");
+
+    ImGui::Separator();
+    ImGui::TextColored(ImVec4(0.4f, 0.9f, 1.0f, 1.0f), "重力枪模型 Gravity Gun");
+    ImGui::SliderFloat("左右位置", &gravityGunOffsetX, -3.00f, 3.00f, "%.2f");
+    ImGui::SliderFloat("上下位置", &gravityGunOffsetY, -3.00f, 3.00f, "%.2f");
+    ImGui::Separator();
+    ImGui::SliderFloat("旋转 偏航 Yaw", &gravityGunYaw, -360.0f, 360.0f, "%.1f");
+    ImGui::SliderFloat("旋转 俯仰 Pitch", &gravityGunPitch, -180.0f, 180.0f, "%.1f");
+    ImGui::SliderFloat("旋转 翻滚 Roll", &gravityGunRoll, -360.0f, 360.0f, "%.1f");
+    ImGui::Separator();
+    ImGui::TextColored(ImVec4(0.4f, 0.9f, 1.0f, 1.0f), "吸取方块 Hold Offset");
+    ImGui::SliderFloat("吸取方块左右", &gravityGunHoldOffsetX, -3.00f, 3.00f, "%.2f");
+    ImGui::SliderFloat("吸取方块上下", &gravityGunHoldOffsetY, -3.00f, 3.00f, "%.2f");
+    if (ImGui::Button("重置重力枪位置/旋转/吸取偏移")) {
+        gravityGunOffsetX = 0.0f;
+        gravityGunOffsetY = 0.0f;
+        gravityGunYaw = 0.0f;
+        gravityGunPitch = 0.0f;
+        gravityGunRoll = 0.0f;
+        gravityGunHoldOffsetX = 0.69f;
+        gravityGunHoldOffsetY = -0.34f;
+    }
+
+    ImGui::Separator();
+    ImGui::TextColored(ImVec4(0.4f, 0.9f, 1.0f, 1.0f), "传送门枪模型 Portal Gun");
+    ImGui::SliderFloat("传送门枪左右", &portalGunOffsetX, -3.00f, 3.00f, "%.2f");
+    ImGui::SliderFloat("传送门枪上下", &portalGunOffsetY, -3.00f, 3.00f, "%.2f");
+    ImGui::Separator();
+    ImGui::SliderFloat("传送门枪 Yaw", &portalGunYaw, -360.0f, 360.0f, "%.1f");
+    ImGui::SliderFloat("传送门枪 Pitch", &portalGunPitch, -180.0f, 180.0f, "%.1f");
+    ImGui::SliderFloat("传送门枪 Roll", &portalGunRoll, -360.0f, 360.0f, "%.1f");
+    ImGui::Separator();
+    ImGui::SliderFloat("传送门枪 Scale", &portalGunScale, 0.10f, 5.00f, "%.2f");
+    if (ImGui::Button("重置传送门枪位置/旋转/缩放")) {
+        portalGunOffsetX = 0.43f;
+        portalGunOffsetY = -0.04f;
+        portalGunYaw = 63.0f;
+        portalGunPitch = 18.0f;
+        portalGunRoll = 0.0f;
+        portalGunScale = 0.5f;
+    }
+
+    ImGui::Separator();
+    ImGui::TextColored(ImVec4(0.4f, 0.9f, 1.0f, 1.0f), "手持方块模型 Block");
+    ImGui::SliderFloat("方块左右", &heldBlockOffsetX, -3.00f, 3.00f, "%.2f");
+    ImGui::SliderFloat("方块上下", &heldBlockOffsetY, -3.00f, 3.00f, "%.2f");
+    ImGui::Separator();
+    ImGui::SliderFloat("方块 Yaw", &heldBlockYaw, -360.0f, 360.0f, "%.1f");
+    ImGui::SliderFloat("方块 Pitch", &heldBlockPitch, -180.0f, 180.0f, "%.1f");
+    ImGui::SliderFloat("方块 Roll", &heldBlockRoll, -360.0f, 360.0f, "%.1f");
+    ImGui::Separator();
+    ImGui::SliderFloat("方块 Scale", &heldBlockScale, 0.10f, 5.00f, "%.2f");
+    if (ImGui::Button("重置方块位置/旋转/缩放")) {
+        heldBlockOffsetX = 0.45f;
+        heldBlockOffsetY = -0.12f;
+        heldBlockYaw = 0.0f;
+        heldBlockPitch = 0.0f;
+        heldBlockRoll = 0.0f;
+        heldBlockScale = 0.3f;
+    }
+    ImGui::TextWrapped("左右：负 = 左，正 = 右；上下：负 = 下，正 = 上。旋转单位：度。Scale: 1.0 = 默认。");
     ImGui::End();
 }
 

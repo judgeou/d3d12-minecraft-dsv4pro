@@ -8,7 +8,7 @@
 #include "physics.h"
 #include "portal.h"
 
-// 右下角手持模型预览的全局缩放（定义在 app.cpp）。
+// 第一人称手持模型的全局缩放（定义在 app.cpp）。
 extern float g_heldItemScale;
 
 class App {

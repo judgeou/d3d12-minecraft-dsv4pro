@@ -114,6 +114,10 @@ public:
     // `launchVel` launches the block (gravity-gun "shoot"); a zero velocity
     // releases it gently in place.
     void EndHold(int index, const b3Vec3& launchVel);
+    // Directly launch a dynamic block (gravity-gun primary fire on a body the
+    // player is not currently holding). The block becomes dynamic, gets the
+    // requested velocity, and tumbles if the launch is fast enough.
+    void LaunchDynamic(int index, const b3Vec3& vel);
 
     b3WorldId GetWorldId() const { return worldId; }
 

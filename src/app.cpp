@@ -5,8 +5,40 @@
 
 static App* s_app = nullptr;
 
-// 右下角手持模型预览的全局缩放，改这里即可让手持模型变大/变小。
+// 第一人称手持模型的全局缩放，改这里即可让手持模型变大/变小。
 float g_heldItemScale = 0.85f;
+// 重力枪 glTF 模型的手持尺寸。调大 = 重力枪更大，调小 = 更小。
+float g_gravityGunScale = 1.0f;
+// 重力枪第一人称视模的屏幕位置偏移（视空间单位）。
+// X: 正 = 右，负 = 左；Y: 正 = 上，负 = 下。
+float g_gravityGunOffsetX = 0.38f;
+float g_gravityGunOffsetY = -0.07f;
+// 重力枪第一人称视模的旋转角度（度）。
+// Yaw: 左右转向；Pitch: 上下俯仰；Roll: 左右翻滚。
+float g_gravityGunYaw = 40.5f;
+float g_gravityGunPitch = 90.0f;
+float g_gravityGunRoll = -52.5f;
+// 重力枪右键吸取方块后，方块保持位置的偏移（世界单位）。
+// X: 正 = 右，负 = 左；Y: 正 = 上，负 = 下。
+float g_gravityGunHoldOffsetX = 0.69f;
+float g_gravityGunHoldOffsetY = -0.34f;
+// 传送门枪第一人称/手持模型的位置和旋转。
+// X: 正 = 右，负 = 左；Y: 正 = 上，负 = 下。旋转单位：度。
+float g_portalGunOffsetX = 0.43f;
+float g_portalGunOffsetY = -0.04f;
+float g_portalGunYaw = 63.0f;
+float g_portalGunPitch = 18.0f;
+float g_portalGunRoll = 0.0f;
+// 传送门枪模型缩放。1.0 = 默认大小。
+float g_portalGunScale = 0.5f;
+// 手持方块（普通方块/植物）的额外位置、旋转和缩放。
+// X: 正 = 右，负 = 左；Y: 正 = 上，负 = 下。旋转单位：度。
+float g_heldBlockOffsetX = 0.45f;
+float g_heldBlockOffsetY = -0.12f;
+float g_heldBlockYaw = 0.0f;
+float g_heldBlockPitch = 0.0f;
+float g_heldBlockRoll = 0.0f;
+float g_heldBlockScale = 0.3f;
 
 bool App::Init(HINSTANCE hInst, int nCmdShow, int width_, int height_,
                bool screenshotMode_, const char* screenshotPath_, uint32_t seed,
@@ -271,41 +303,12 @@ void App::ComputeHeldTransform(HeldItemTransform& out, float dt, uint8_t heldBlo
 }
 
 float3 App::HeldModelWorldPos(const HeldItemTransform& held) const {
-    // The held-item model matrix maps the unit cube into VIEW space (the corner
-    // preview uses an identity view). Its translation is therefore the model
-    // center in view space.
+    // All held items are first-person viewmodels now: `held.model` maps the
+    // model directly into the main camera's view space, so the model center in
+    // world space is simply the inverse view transform applied to that
+    // view-space point.
     float3 vm = { held.model.m[3][0], held.model.m[3][1], held.model.m[3][2] };
-
-    // Project that view-space point through the same corner-view projection the
-    // held-item pass uses, so we get the exact screen pixel of the model.
-    mat4 heldProj = PerspectiveFovLH(60.0f * (float)M_PI / 180.0f, 1.0f, 0.05f, 10.0f);
-    float clipX = heldProj.m[0][0] * vm.x + heldProj.m[1][0] * vm.y + heldProj.m[2][0] * vm.z + heldProj.m[3][0];
-    float clipY = heldProj.m[0][1] * vm.x + heldProj.m[1][1] * vm.y + heldProj.m[2][1] * vm.z + heldProj.m[3][1];
-    float clipW = heldProj.m[0][3] * vm.x + heldProj.m[1][3] * vm.y + heldProj.m[2][3] * vm.z + heldProj.m[3][3];
-    if (fabsf(clipW) < 1e-5f) clipW = 1e-5f;
-    float ndcX = clipX / clipW;
-    float ndcY = clipY / clipW;
-
-    float W = (float)width, H = (float)height;
-    float S = std::min(W, H) * 0.28f;
-    // Flush with the bottom-right screen edge (no margin).
-    float vx = W - S;
-    float vy = H - S;
-    float screenX = vx + (ndcX * 0.5f + 0.5f) * S;
-    float screenY = vy + (0.5f - ndcY * 0.5f) * S;
-
-    // Unproject that screen pixel through the MAIN scene projection at the
-    // held-model depth, giving a view-space point that the main camera will
-    // render at the same screen location as the corner-preview model.
-    float aspect = (float)g_gpu.sceneWidth / (float)g_gpu.sceneHeight;
-    float yScale = 1.0f / tanf(70.0f * (float)M_PI / 180.0f * 0.5f);
-    float xScale = yScale / aspect;
-    float depth = vm.z > 0.05f ? vm.z : 0.82f;
-    float ndcMainX = 2.0f * screenX / W - 1.0f;
-    float ndcMainY = 1.0f - 2.0f * screenY / H;
-    float3 viewPoint = { ndcMainX * depth / xScale, ndcMainY * depth / yScale, depth };
-
-    return TransformPoint(MatInverse(player.ViewMatrix()), viewPoint);
+    return TransformPoint(MatInverse(player.ViewMatrix()), vm);
 }
 
 void App::HandleInput() {
@@ -463,7 +466,7 @@ void App::Tick() {
     portals.UpdateDynamics(physics);
 
     // Compute the held-item transform once before interaction so grenade throws
-    // and the trajectory preview can originate from the bottom-right model.
+    // and the trajectory preview can originate from the first-person viewmodel.
     uint8_t heldBlockId = grenadeMode ? B_Grenade : hotbar[hotbarSlot];
     HeldItemTransform held;
     ComputeHeldTransform(held, dt, heldBlockId);
@@ -478,7 +481,7 @@ void App::Tick() {
     uint8_t blk = hotbar[hotbarSlot];
 
     // Grenade launch parameters. The launch point is the held model's screen
-    // position (bottom-right), unprojected into the world; the launch direction
+    // position, transformed into world space; the launch direction
     // is from that point toward whatever the crosshair is aiming at.
     float3 grenadeMuzzleWorld;
     float3 grenadeThrowVel;
@@ -494,7 +497,7 @@ void App::Tick() {
 
     if (grenadeMode) {
         // ---- Grenade mode ----
-        // Left click throws a grenade from the bottom-right held model, toward
+        // Left click throws a grenade from the first-person held model, toward
         // the crosshair. The grenade is a Box3D dynamic body, so gravity,
         // bouncing and collisions are all handled by the physics world.
         if (input.breakL) {
@@ -540,22 +543,29 @@ void App::Tick() {
         // view line so the player can see over it.
         if (grabbedIndex >= 0) {
             float3 fwd = dir;
+            float h = sqrtf(fwd.x * fwd.x + fwd.z * fwd.z);
+            float3 right = h > 1e-4f ? float3{ fwd.z / h, 0.0f, -fwd.x / h }
+                                     : float3{ 1.0f, 0.0f, 0.0f };
             float3 holdAt = {
-                eye.x + fwd.x * holdDist,
-                eye.y + fwd.y * holdDist - 0.25f,
-                eye.z + fwd.z * holdDist
+                eye.x + fwd.x * holdDist + right.x * g_gravityGunHoldOffsetX,
+                eye.y + fwd.y * holdDist + g_gravityGunHoldOffsetY,
+                eye.z + fwd.z * holdDist + right.z * g_gravityGunHoldOffsetX
             };
             physics.UpdateHold(grabbedIndex,
                 b3Vec3{ holdAt.x, holdAt.y, holdAt.z }, dt);
         }
 
-        // Left click: launch the held block (if any).
+        // Left click: launch the held block, or if nothing is being held, punt
+        // the dynamic block under the crosshair away from the player (HL2-style
+        // gravity-gun primary fire).
         if (input.breakL) {
+            float3 fwd = dir;
+            b3Vec3 launchVel = { fwd.x * 30.0f, fwd.y * 30.0f + 2.0f, fwd.z * 30.0f };
             if (grabbedIndex >= 0) {
-                float3 fwd = dir;
-                b3Vec3 launchVel = { fwd.x * 30.0f, fwd.y * 30.0f + 2.0f, fwd.z * 30.0f };
                 physics.EndHold(grabbedIndex, launchVel);
                 grabbedIndex = -1;
+            } else if (dynCloser) {
+                physics.LaunchDynamic(dynHit.index, launchVel);
             }
         }
         // Right click: grab the rigid body under the crosshair, or gently set
@@ -626,7 +636,7 @@ void App::Tick() {
     {
         grenadeVis.trajectory.clear();
         if (grenadeMode) {
-            // Predict the flight path from the bottom-right held model, using
+            // Predict the flight path from the first-person held model, using
             // the same launch point/velocity the actual throw will use, until
             // it hits a solid block or the ground, or until the fuse would
             // detonate anyway.
@@ -696,7 +706,15 @@ void App::Tick() {
     GatherStats(stats, dt * 1000.0f);
     debugUI.NewFrame(dt * 1000.0f);
     if (showPerfPanel) debugUI.Draw(stats);
-    if (showSettings) debugUI.DrawSettings(renderScale);
+    if (showSettings) debugUI.DrawSettings(renderScale, g_gravityGunOffsetX, g_gravityGunOffsetY,
+                                           g_gravityGunYaw, g_gravityGunPitch, g_gravityGunRoll,
+                                           g_gravityGunHoldOffsetX, g_gravityGunHoldOffsetY,
+                                           g_portalGunOffsetX, g_portalGunOffsetY,
+                                           g_portalGunYaw, g_portalGunPitch, g_portalGunRoll,
+                                           g_portalGunScale,
+                                           g_heldBlockOffsetX, g_heldBlockOffsetY,
+                                           g_heldBlockYaw, g_heldBlockPitch, g_heldBlockRoll,
+                                           g_heldBlockScale);
     debugUI.Render();
 
     g_gpu.EndFrame();

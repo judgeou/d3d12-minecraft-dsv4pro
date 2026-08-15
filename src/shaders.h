@@ -179,8 +179,8 @@ float4 PSMain_Particle(PSIn i) : SV_TARGET {
     return float4(tint.rgb, tint.a);
 }
 
-// ---------------- Held block (bottom-right HUD preview) ----------------
-// The corner-view projection and the item's camera-space model matrix are
+// ---------------- Held item (first-person viewmodel) ----------------
+// The main-camera projection and the item's camera-space model matrix are
 // combined into `viewProj` on the CPU (view = identity). i.worldPos is the
 // item-local position; the item sits close to the (camera) origin, so
 // PlayerLight() and distance-based effects still behave sensibly.
@@ -213,6 +213,46 @@ float4 PSMain_HeldTranslucent(PSIn i) : SV_TARGET {
     float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
     float3 lit = c.rgb * i.bright * light;
     return float4(lit, c.a / 255.0);
+}
+
+// ---------------- Held gravity gun (glTF model) ----------------
+// Samples the model's base-color texture (t0) and emissive texture (t1) with
+// the linear clamped sampler (s1). `i.bright` carries the per-vertex normal
+// shading baked on the CPU, and the frame constants add the time-of-day light.
+float4 PSMain_GravityGun(PSIn i) : SV_TARGET {
+    float4 base = tex.Sample(portalSamp, i.uv);
+    float4 emissive = portalTex.Sample(portalSamp, i.uv);
+    float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
+    float3 lit = base.rgb * i.bright * light + emissive.rgb * 2.5;
+    return float4(lit, 1.0);
+}
+
+// ---------------- Held colored model (portal gun GLB) ----------------
+struct VSInHeldColor {
+    float3 pos : POSITION;
+    float2 uv  : TEXCOORD;
+    float4 color : COLOR;
+};
+struct PSInHeldColor {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD;
+    float4 color : COLOR;
+    float3 worldPos : TEXCOORD1;
+};
+
+PSInHeldColor VSMain_HeldColor(VSInHeldColor i) {
+    PSInHeldColor o;
+    o.pos = mul(viewProj, float4(i.pos, 1.0));
+    o.uv = i.uv;
+    o.color = i.color;
+    o.worldPos = i.pos;
+    return o;
+}
+
+float4 PSMain_HeldColor(PSInHeldColor i) : SV_TARGET {
+    float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
+    float3 lit = i.color.rgb * light;
+    return float4(lit, i.color.a);
 }
 
 // ---------------- Sky ----------------

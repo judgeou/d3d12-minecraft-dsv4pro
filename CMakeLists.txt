@@ -40,7 +40,7 @@ add_executable(minecraft
   ${IMGUI_DIR}/imgui_impl_dx12.cpp
 )
 
-target_include_directories(minecraft PRIVATE src ${IMGUI_DIR})
+target_include_directories(minecraft PRIVATE src ${IMGUI_DIR} third_party/tinygltf/attic)
 
 target_link_libraries(minecraft
   box3d::box3d

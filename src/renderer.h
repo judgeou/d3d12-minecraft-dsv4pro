@@ -28,9 +28,9 @@ struct SceneState {
 // Compute sky/sun/fog colors from the time of day (0..1).
 void ComputeSky(float time, SceneState& s);
 
-// Camera-space transform of the held (bottom-right preview) block. The view is
-// identity, so the model matrix maps the unit cube straight into view space;
-// the renderer multiplies it by the corner-view projection on the CPU.
+// Camera-space transform of the held (first-person viewmodel) block. The view
+// is identity, so the model matrix maps the unit cube straight into view space;
+// the renderer multiplies it by the main-camera projection on the CPU.
 struct HeldItemTransform {
     mat4 model;
 };
@@ -58,6 +58,28 @@ struct GrenadeVisualState {
     std::vector<FlashRender> flashes;      // explosion-position flashes
 };
 
+// Global scale for the held GLB gravity-gun model (defined in app.cpp next to
+// g_heldItemScale). The model is uniformly scaled by this value before the
+// regular held-item transform is applied.
+extern float g_gravityGunScale;
+extern float g_gravityGunOffsetX;
+extern float g_gravityGunOffsetY;
+extern float g_gravityGunYaw;
+extern float g_gravityGunPitch;
+extern float g_gravityGunRoll;
+extern float g_portalGunOffsetX;
+extern float g_portalGunOffsetY;
+extern float g_portalGunYaw;
+extern float g_portalGunPitch;
+extern float g_portalGunRoll;
+extern float g_portalGunScale;
+extern float g_heldBlockOffsetX;
+extern float g_heldBlockOffsetY;
+extern float g_heldBlockYaw;
+extern float g_heldBlockPitch;
+extern float g_heldBlockRoll;
+extern float g_heldBlockScale;
+
 // Draw-call counts collected by Renderer::Render (one frame's worth).
 struct RenderStats {
     int skyDrawCalls = 0;
@@ -70,6 +92,10 @@ struct RenderStats {
 class Renderer {
 public:
     struct UIVertex { float x, y, u, v; float r, g, b, a; };
+
+    // Per-vertex colored held-model mesh (used by the portal-gun GLB, which has
+    // materials with baseColorFactor but no textures).
+    struct HeldColorVertex { float x, y, z; float u, v; float r, g, b, a; };
 
     // Per-instance data for instanced dynamic (falling) blocks. Bound to vertex
     // buffer slot 1 (per-instance data) and consumed by VSMain_BlockInst.
@@ -86,6 +112,8 @@ public:
     ComPtr<ID3D12PipelineState> psoBlockOpaque, psoBlockTranslucent;
     ComPtr<ID3D12PipelineState> psoBlockOpaqueInst, psoBlockTranslucentInst;
     ComPtr<ID3D12PipelineState> psoHeldOpaque, psoHeldCutout, psoHeldTranslucent;
+    ComPtr<ID3D12PipelineState> psoGravityGun;
+    ComPtr<ID3D12PipelineState> psoHeldColorOpaque, psoHeldColorBlend;
     ComPtr<ID3D12PipelineState> psoPortal;
     ComPtr<ID3D12PipelineState> psoPortalTex;
     ComPtr<ID3D12PipelineState> psoParticle;
@@ -153,15 +181,33 @@ private:
     std::unordered_map<uint8_t, GpuMesh> heldCubeMeshes;
     std::unordered_map<uint8_t, GpuMesh> heldCrossMeshes;
 
-    // Procedural gravity-gun mesh (built once, reused every frame while the
-    // gravity gun is active).
+    // Gravity-gun mesh and PBR textures loaded from a glTF/GLB model. The GLB
+    // is parsed once in Init(); the GPU mesh is uploaded lazily on first use
+    // (when the current frame command list is open).
+    void LoadGravityGunAssets();
     GpuMesh& GetGravityGunMesh();
     GpuMesh gravityGunMesh;
+    std::vector<WorldVertex> gravityGunCpuVerts;
+    std::vector<uint32_t> gravityGunCpuIdx;
+    ComPtr<ID3D12Resource> gravityGunBaseTex;
+    ComPtr<ID3D12Resource> gravityGunEmissiveTex;
+    bool gravityGunAssetsLoaded = false;
 
-    // Procedural portal-gun mesh (built once, reused while the portal gun is
-    // active), and a unit portal-opening quad (normal +Z, in the XY plane).
+    // GLB portal-gun model (no textures; per-vertex material colors). Opaque
+    // and alpha-blended (glass) triangles are split into two meshes.
+    void LoadPortalGunAssets();
     GpuMesh& GetPortalGunMesh();
+    GpuMesh& GetPortalGunBlendMesh();
     GpuMesh portalGunMesh;
+    GpuMesh portalGunBlendMesh;
+    std::vector<HeldColorVertex> portalGunCpuVerts;
+    std::vector<uint32_t> portalGunCpuIdx;
+    std::vector<HeldColorVertex> portalGunBlendCpuVerts;
+    std::vector<uint32_t> portalGunBlendCpuIdx;
+    bool portalGunAssetsLoaded = false;
+    bool portalGunGltfValid = false;
+
+    // Unit portal-opening quad (normal +Z, in the XY plane).
     GpuMesh& GetPortalQuadMesh();
     GpuMesh portalQuadMesh;
 };

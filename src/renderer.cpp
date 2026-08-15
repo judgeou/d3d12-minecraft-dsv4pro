@@ -3,6 +3,11 @@
 #include "texture_atlas.h"
 #include "physics.h"
 
+#define TINYGLTF_IMPLEMENTATION
+#define TINYGLTF_NO_STB_IMAGE_WRITE
+#define STB_IMAGE_IMPLEMENTATION
+#include "tiny_gltf.h"
+
 void ComputeSky(float time, SceneState& s) {
     s.time = time;
     float angle = time * 2.0f * (float)M_PI;
@@ -109,6 +114,138 @@ D3D12_BLEND_DESC AlphaBlend() {
 
 } // namespace
 
+namespace {
+
+// ---- tinygltf / GLB helpers ---------------------------------------------
+
+static bool ReadVec3Attrib(const tinygltf::Model& model, int accessorIndex,
+                           std::vector<float3>& out) {
+    out.clear();
+    if (accessorIndex < 0 || accessorIndex >= (int)model.accessors.size()) return false;
+    const tinygltf::Accessor& a = model.accessors[accessorIndex];
+    if (a.type != TINYGLTF_TYPE_VEC3 || a.componentType != TINYGLTF_COMPONENT_TYPE_FLOAT) return false;
+    if (a.bufferView < 0 || a.bufferView >= (int)model.bufferViews.size()) return false;
+    const tinygltf::BufferView& bv = model.bufferViews[a.bufferView];
+    if (bv.buffer < 0 || bv.buffer >= (int)model.buffers.size()) return false;
+    const std::vector<unsigned char>& buf = model.buffers[bv.buffer].data;
+    size_t stride = bv.byteStride ? bv.byteStride : sizeof(float) * 3;
+    size_t base = bv.byteOffset + a.byteOffset;
+    if (a.count == 0) return true;
+    if (base + (a.count - 1) * stride + sizeof(float) * 3 > buf.size()) return false;
+    out.resize(a.count);
+    for (size_t i = 0; i < a.count; i++) {
+        const unsigned char* p = buf.data() + base + i * stride;
+        float x, y, z;
+        memcpy(&x, p, 4); memcpy(&y, p + 4, 4); memcpy(&z, p + 8, 4);
+        out[i] = { x, y, z };
+    }
+    return true;
+}
+
+static bool ReadVec2Attrib(const tinygltf::Model& model, int accessorIndex,
+                           std::vector<float2>& out) {
+    out.clear();
+    if (accessorIndex < 0 || accessorIndex >= (int)model.accessors.size()) return false;
+    const tinygltf::Accessor& a = model.accessors[accessorIndex];
+    if (a.type != TINYGLTF_TYPE_VEC2 || a.componentType != TINYGLTF_COMPONENT_TYPE_FLOAT) return false;
+    if (a.bufferView < 0 || a.bufferView >= (int)model.bufferViews.size()) return false;
+    const tinygltf::BufferView& bv = model.bufferViews[a.bufferView];
+    if (bv.buffer < 0 || bv.buffer >= (int)model.buffers.size()) return false;
+    const std::vector<unsigned char>& buf = model.buffers[bv.buffer].data;
+    size_t stride = bv.byteStride ? bv.byteStride : sizeof(float) * 2;
+    size_t base = bv.byteOffset + a.byteOffset;
+    if (a.count == 0) return true;
+    if (base + (a.count - 1) * stride + sizeof(float) * 2 > buf.size()) return false;
+    out.resize(a.count);
+    for (size_t i = 0; i < a.count; i++) {
+        const unsigned char* p = buf.data() + base + i * stride;
+        float u, v;
+        memcpy(&u, p, 4); memcpy(&v, p + 4, 4);
+        out[i] = { u, v };
+    }
+    return true;
+}
+
+static bool ReadScalarIndices(const tinygltf::Model& model, int accessorIndex,
+                              std::vector<uint32_t>& out) {
+    out.clear();
+    if (accessorIndex < 0 || accessorIndex >= (int)model.accessors.size()) return false;
+    const tinygltf::Accessor& a = model.accessors[accessorIndex];
+    if (a.type != TINYGLTF_TYPE_SCALAR) return false;
+    if (a.bufferView < 0 || a.bufferView >= (int)model.bufferViews.size()) return false;
+    const tinygltf::BufferView& bv = model.bufferViews[a.bufferView];
+    if (bv.buffer < 0 || bv.buffer >= (int)model.buffers.size()) return false;
+    const std::vector<unsigned char>& buf = model.buffers[bv.buffer].data;
+    size_t compSize = 0;
+    if (a.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT) compSize = 4;
+    else if (a.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT) compSize = 2;
+    else if (a.componentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE) compSize = 1;
+    else return false;
+    size_t stride = bv.byteStride ? bv.byteStride : compSize;
+    size_t base = bv.byteOffset + a.byteOffset;
+    if (a.count == 0) return true;
+    if (base + (a.count - 1) * stride + compSize > buf.size()) return false;
+    out.resize(a.count);
+    for (size_t i = 0; i < a.count; i++) {
+        const unsigned char* p = buf.data() + base + i * stride;
+        if (compSize == 4) memcpy(&out[i], p, 4);
+        else if (compSize == 2) { uint16_t v; memcpy(&v, p, 2); out[i] = v; }
+        else out[i] = *p;
+    }
+    return true;
+}
+
+static std::vector<std::vector<uint8_t>> BuildMipChainRGBA8(const std::vector<unsigned char>& rgba,
+                                                            int w, int h) {
+    std::vector<std::vector<uint8_t>> mips;
+    if (w <= 0 || h <= 0 || rgba.size() < (size_t)w * h * 4) return mips;
+    mips.push_back(std::vector<uint8_t>(rgba.begin(), rgba.begin() + (size_t)w * h * 4));
+    int cw = w, ch = h;
+    while (cw > 1 || ch > 1) {
+        int nw = std::max(1, cw / 2);
+        int nh = std::max(1, ch / 2);
+        std::vector<uint8_t> dst((size_t)nw * nh * 4);
+        for (int y = 0; y < nh; y++) {
+            int y0 = y * 2;
+            int y1 = std::min(ch - 1, y0 + 1);
+            for (int x = 0; x < nw; x++) {
+                int x0 = x * 2;
+                int x1 = std::min(cw - 1, x0 + 1);
+                for (int c = 0; c < 4; c++) {
+                    int sum = mips.back()[(size_t)(y0 * cw + x0) * 4 + c]
+                            + mips.back()[(size_t)(y0 * cw + x1) * 4 + c]
+                            + mips.back()[(size_t)(y1 * cw + x0) * 4 + c]
+                            + mips.back()[(size_t)(y1 * cw + x1) * 4 + c];
+                    dst[(size_t)(y * nw + x) * 4 + c] = (uint8_t)((sum + 2) / 4);
+                }
+            }
+        }
+        mips.push_back(std::move(dst));
+        cw = nw; ch = nh;
+    }
+    return mips;
+}
+
+static std::vector<std::vector<uint8_t>> MakeWhiteMipChain() {
+    std::vector<std::vector<uint8_t>> mips;
+    mips.push_back({ 255, 255, 255, 255 });
+    return mips;
+}
+
+static void CreateModelTextureSrv(ComPtr<ID3D12Resource>& tex, UINT mipCount, int slot) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+    srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MostDetailedMip = 0;
+    srv.Texture2D.MipLevels = mipCount ? mipCount : 1;
+    srv.Texture2D.PlaneSlice = 0;
+    srv.Texture2D.ResourceMinLODClamp = 0;
+    g_gpu.device->CreateShaderResourceView(tex.Get(), &srv, g_gpu.SrvCpu(slot));
+}
+
+} // namespace
+
 // Fill the per-frame constant buffer (b0) from a scene state. Shared by the
 // main scene pass and every recursive portal-view pass (which differ only in
 // viewProj / camPos / clipPlane).
@@ -152,6 +289,9 @@ void Renderer::Init() {
     ComPtr<ID3DBlob> psHeld = CompileShader("PSMain_Held", "ps_5_0");
     ComPtr<ID3DBlob> psHeldCutout = CompileShader("PSMain_HeldCutout", "ps_5_0");
     ComPtr<ID3DBlob> psHeldTrans = CompileShader("PSMain_HeldTranslucent", "ps_5_0");
+    ComPtr<ID3DBlob> psGravityGun = CompileShader("PSMain_GravityGun", "ps_5_0");
+    ComPtr<ID3DBlob> vsHeldColor = CompileShader("VSMain_HeldColor", "vs_5_0");
+    ComPtr<ID3DBlob> psHeldColor = CompileShader("PSMain_HeldColor", "ps_5_0");
     ComPtr<ID3DBlob> psPortal = CompileShader("PSMain_Portal", "ps_5_0");
     ComPtr<ID3DBlob> psPortalTex = CompileShader("PSMain_PortalTex", "ps_5_0");
     ComPtr<ID3DBlob> psParticle = CompileShader("PSMain_Particle", "ps_5_0");
@@ -162,6 +302,11 @@ void Renderer::Init() {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "COLOR", 0, DXGI_FORMAT_R32_FLOAT, 0, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    };
+    D3D12_INPUT_ELEMENT_DESC heldColorLayout[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
     };
     D3D12_INPUT_ELEMENT_DESC uiLayout[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -196,13 +341,24 @@ void Renderer::Init() {
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
     psoBlockTranslucentInst = MakePso(rs, vsBlockInst.Get(), psWater.Get(), blockInstLayout, 7,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
-    // Held-item preview: same layout, but the vertex shader bakes the model
-    // matrix into viewProj (view = identity) for the corner-viewport pass.
+    // Held-item viewmodel: same layout, but the vertex shader bakes the model
+    // matrix into viewProj (view = identity) for the first-person viewmodel pass.
     psoHeldOpaque = MakePso(rs, vsHeld.Get(), psHeld.Get(), worldLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
     psoHeldCutout = MakePso(rs, vsHeld.Get(), psHeldCutout.Get(), worldLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
     psoHeldTranslucent = MakePso(rs, vsHeld.Get(), psHeldTrans.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
+    // Gravity gun: the held-item vertex shader (identity view, camera-space model)
+    // but a dedicated pixel shader that samples the glTF base-color + emissive
+    // textures through the linear clamp sampler.
+    psoGravityGun = MakePso(rs, vsHeld.Get(), psGravityGun.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
+    // Portal gun GLB: per-vertex colored mesh, split into opaque and
+    // alpha-blended (glass) draws.
+    psoHeldColorOpaque = MakePso(rs, vsHeldColor.Get(), psHeldColor.Get(), heldColorLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
+    psoHeldColorBlend = MakePso(rs, vsHeldColor.Get(), psHeldColor.Get(), heldColorLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     // Portal openings: world-space quads drawn translucent (no depth write), the
     // vertex shader places them via flags.xyz + rotation (same path as blocks).
@@ -277,6 +433,8 @@ void Renderer::Init() {
 
     CreateUiBuffers();
     CreateInstanceBuffers();
+    LoadGravityGunAssets();
+    LoadPortalGunAssets();
 }
 
 void Renderer::CreateUiBuffers() {
@@ -514,136 +672,368 @@ GpuMesh& Renderer::GetHeldCrossMesh(uint8_t blockId) {
     return heldCrossMeshes[blockId];
 }
 
+void Renderer::LoadGravityGunAssets() {
+    if (gravityGunAssetsLoaded) return;
+    gravityGunAssetsLoaded = true;
+
+    // The model is a glTF binary (.glb) with a single mesh, one PBR material,
+    // and four embedded PNG textures. We use the base-color and emissive maps;
+    // the mesh itself is re-centered and re-oriented so the longest axis (the
+    // barrel, stored as +Z in the source asset) maps to +X and +Y stays up,
+    // matching the held-item orientation used by the procedural guns.
+    tinygltf::Model model;
+    tinygltf::TinyGLTF loader;
+    std::string err, warn;
+    const char* paths[] = {
+        "assets/models/half_life_2_gravity_gun.glb",
+        "../assets/models/half_life_2_gravity_gun.glb",
+    };
+    bool loaded = false;
+    for (const char* path : paths) {
+        err.clear(); warn.clear();
+        if (loader.LoadBinaryFromFile(&model, &err, &warn, path)) {
+            loaded = true;
+            break;
+        }
+        LogError("LoadBinaryFromFile('%s') failed: %s", path, err.c_str());
+    }
+    if (!loaded) {
+        LogError("Gravity-gun GLB could not be loaded; held model will fall back to a placeholder cube");
+    }
+
+    // Find the first triangle primitive from the first mesh that has both
+    // POSITION and indices. The Half-Life 2 GLB has exactly one such primitive.
+    const tinygltf::Primitive* prim = nullptr;
+    if (loaded) {
+        for (const auto& mesh : model.meshes) {
+            for (const auto& p : mesh.primitives) {
+                if (p.mode != TINYGLTF_MODE_TRIANGLES && p.mode != -1) continue;
+                if (p.attributes.find("POSITION") == p.attributes.end()) continue;
+                if (p.indices < 0) continue;
+                prim = &p;
+                break;
+            }
+            if (prim) break;
+        }
+    }
+    if (!prim) loaded = false;
+
+    if (loaded) {
+        std::vector<float3> positions;
+        std::vector<float3> normals;
+        std::vector<float2> uvs;
+        std::vector<uint32_t> indices;
+        auto posIt = prim->attributes.find("POSITION");
+        auto nrmIt = prim->attributes.find("NORMAL");
+        auto uvIt = prim->attributes.find("TEXCOORD_0");
+        loaded = ReadVec3Attrib(model, posIt->second, positions);
+        if (nrmIt != prim->attributes.end()) ReadVec3Attrib(model, nrmIt->second, normals);
+        if (uvIt != prim->attributes.end()) ReadVec2Attrib(model, uvIt->second, uvs);
+        loaded = loaded && ReadScalarIndices(model, prim->indices, indices);
+        if (!loaded || positions.empty() || indices.empty()) {
+            LogError("Gravity-gun GLB has invalid mesh accessors");
+            loaded = false;
+        } else {
+            if (uvs.size() != positions.size()) uvs.assign(positions.size(), float2{0.0f, 0.0f});
+            if (normals.size() != positions.size()) normals.assign(positions.size(), float3{0.0f, 1.0f, 0.0f});
+
+            // Re-orient: old +Z (barrel) -> new +X, old +Y stays +Y. This is a
+            // 90-degree rotation around Y, preserving the model's up direction.
+            mat4 rotate = RotateYMat(-(float)M_PI / 2.0f);
+            std::vector<float3> rpos(positions.size());
+            std::vector<float3> rnrm(positions.size());
+            float3 mn = { FLT_MAX, FLT_MAX, FLT_MAX };
+            float3 mx = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+            for (size_t i = 0; i < positions.size(); i++) {
+                rpos[i] = TransformPoint(rotate, positions[i]);
+                rnrm[i] = Normalize(TransformPoint(rotate, normals[i]));
+                mn.x = std::min(mn.x, rpos[i].x); mn.y = std::min(mn.y, rpos[i].y); mn.z = std::min(mn.z, rpos[i].z);
+                mx.x = std::max(mx.x, rpos[i].x); mx.y = std::max(mx.y, rpos[i].y); mx.z = std::max(mx.z, rpos[i].z);
+            }
+            float3 center = { (mn.x + mx.x) * 0.5f, (mn.y + mx.y) * 0.5f, (mn.z + mx.z) * 0.5f };
+            float spanX = mx.x - mn.x, spanY = mx.y - mn.y, spanZ = mx.z - mn.z;
+            float maxSpan = std::max(spanX, std::max(spanY, spanZ));
+            float invMaxSpan = maxSpan > 1e-6f ? 1.0f / maxSpan : 1.0f;
+
+            // The mesh is stored with its longest axis normalized to 1.0. The
+            // user-controlled `g_gravityGunScale` is applied at draw time so it
+            // can be clamped against the corner viewport's left/top edges
+            // (the viewmodel is free to extend toward the screen edges).
+            float3 heroLight = Normalize({ 0.35f, 0.70f, 0.80f });
+
+            gravityGunCpuVerts.resize(positions.size());
+            for (size_t i = 0; i < positions.size(); i++) {
+                float3 p = { (rpos[i].x - center.x) * invMaxSpan,
+                             (rpos[i].y - center.y) * invMaxSpan,
+                             (rpos[i].z - center.z) * invMaxSpan };
+                float ndl = std::max(0.0f, Dot(rnrm[i], heroLight));
+                gravityGunCpuVerts[i] = { p.x, p.y, p.z, uvs[i].x, uvs[i].y, 0.35f + 0.65f * ndl };
+            }
+            gravityGunCpuIdx = std::move(indices);
+            LogError("Gravity-gun GLB loaded: %zu vertices, %zu indices, span %.2f",
+                     gravityGunCpuVerts.size(), gravityGunCpuIdx.size(), maxSpan);
+        }
+    }
+
+    // Create the two model textures (base color + emissive) in the shared
+    // shader-visible SRV heap, at slots reserved after the atlas and portal
+    // SRVs. If the model did not provide usable images we still create 1x1
+    // white placeholders so the gravity-gun PSO always has valid bindings.
+    auto loadImage = [&](int texIndex, ComPtr<ID3D12Resource>& tex, int slot) {
+        int imgIndex = -1;
+        if (loaded && texIndex >= 0 && texIndex < (int)model.textures.size()) {
+            imgIndex = model.textures[texIndex].source;
+        }
+        if (imgIndex < 0 || imgIndex >= (int)model.images.size()) {
+            auto mips = MakeWhiteMipChain();
+            g_gpu.UploadTexture(tex, mips, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
+            CreateModelTextureSrv(tex, (UINT)mips.size(), slot);
+            return;
+        }
+        const tinygltf::Image& img = model.images[imgIndex];
+        if (img.width <= 0 || img.height <= 0 || img.component != 4 || img.bits != 8 ||
+            img.image.size() < (size_t)img.width * img.height * 4) {
+            auto mips = MakeWhiteMipChain();
+            g_gpu.UploadTexture(tex, mips, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
+            CreateModelTextureSrv(tex, (UINT)mips.size(), slot);
+            return;
+        }
+        auto mips = BuildMipChainRGBA8(img.image, img.width, img.height);
+        g_gpu.UploadTexture(tex, mips, img.width, img.height, DXGI_FORMAT_R8G8B8A8_UNORM);
+        CreateModelTextureSrv(tex, (UINT)mips.size(), slot);
+    };
+
+    int baseTexIndex = -1;
+    int emissiveTexIndex = -1;
+    if (loaded && !model.materials.empty()) {
+        const tinygltf::Material& mat = model.materials[0];
+        baseTexIndex = mat.pbrMetallicRoughness.baseColorTexture.index;
+        emissiveTexIndex = mat.emissiveTexture.index;
+    }
+    loadImage(baseTexIndex, gravityGunBaseTex, GpuContext::kModelTextureSrvBase);
+    loadImage(emissiveTexIndex, gravityGunEmissiveTex, GpuContext::kModelTextureSrvBase + 1);
+}
+
 GpuMesh& Renderer::GetGravityGunMesh() {
     if (gravityGunMesh.indexCount != 0) return gravityGunMesh;
 
-    // Procedurally assembled gravity gun: a cluster of axis-aligned boxes, each
-    // textured with an existing atlas tile (no new assets/shaders). +X is the
-    // barrel (forward), +Y up, -Y the grip, matching the held-item orientation.
-    std::vector<WorldVertex> verts;
-    std::vector<uint32_t> idx;
-    verts.reserve(24 * 8);
-    idx.reserve(36 * 8);
+    if (!gravityGunAssetsLoaded) LoadGravityGunAssets();
 
-    auto addBox = [&](float x0, float y0, float z0, float x1, float y1, float z1, int tile) {
-        float u0, v0, u1, v1;
-        g_atlas.TileUV(tile, u0, v0, u1, v1);
-        float uv[4][2] = { { u0, v0 }, { u1, v0 }, { u1, v1 }, { u0, v1 } };
-        // Map the centered unit cube onto the axis-aligned box.
-        float3 corners[6][4];
-        for (int f = 0; f < 6; f++)
-            for (int k = 0; k < 4; k++) {
-                corners[f][k] = {
-                    x0 + (kCubeCorners[f][k].x + 0.5f) * (x1 - x0),
-                    y0 + (kCubeCorners[f][k].y + 0.5f) * (y1 - y0),
-                    z0 + (kCubeCorners[f][k].z + 0.5f) * (z1 - z0),
-                };
-            }
-        for (int f = 0; f < 6; f++) {
-            uint32_t base = (uint32_t)verts.size();
-            for (int k = 0; k < 4; k++) {
-                WorldVertex wv;
-                wv.x = corners[f][k].x;
-                wv.y = corners[f][k].y;
-                wv.z = corners[f][k].z;
-                wv.u = uv[k][0];
-                wv.v = uv[k][1];
-                wv.bright = kFaceShade[f];
-                verts.push_back(wv);
-            }
-            idx.push_back(base + 0);
-            idx.push_back(base + 1);
-            idx.push_back(base + 2);
-            idx.push_back(base + 0);
-            idx.push_back(base + 2);
-            idx.push_back(base + 3);
-        }
-    };
+    if (!gravityGunCpuVerts.empty()) {
+        GpuMesh m;
+        g_gpu.UploadMesh(gravityGunCpuVerts.data(), (UINT)sizeof(WorldVertex),
+                         (UINT)gravityGunCpuVerts.size(),
+                         gravityGunCpuIdx.data(), (UINT)gravityGunCpuIdx.size(), m);
+        gravityGunMesh = m;
+        return gravityGunMesh;
+    }
 
-    // Main body (chunky housing around the origin).
-    addBox(-0.40f, -0.15f, -0.16f, 0.42f, 0.15f, 0.16f, T_Stone);
-    // Barrel: extends forward (+X) from the body.
-    addBox(0.42f, -0.06f, -0.06f, 0.85f, 0.06f, 0.06f, T_IronOre);
-    // Muzzle ring (gold) at the barrel tip.
-    addBox(0.80f, -0.10f, -0.10f, 0.92f, 0.10f, 0.10f, T_GoldOre);
-    // Grip: down and slightly back (-Y).
-    addBox(-0.30f, -0.40f, -0.09f, -0.05f, -0.15f, 0.09f, T_Cobblestone);
-    // Top "claw" prongs (two dark plates rising above the body).
-    addBox(-0.20f, 0.15f, -0.16f, -0.02f, 0.40f, -0.04f, T_CoalOre);
-    addBox(-0.20f, 0.15f, 0.04f, -0.02f, 0.40f, 0.16f, T_CoalOre);
-    // Rear energy cell (blue-ish steel plate at the back).
-    addBox(-0.46f, -0.08f, -0.10f, -0.40f, 0.08f, 0.10f, T_DiamondOre);
-
-    GpuMesh m;
-    g_gpu.UploadMesh(verts.data(), (UINT)sizeof(WorldVertex), (UINT)verts.size(),
-                     idx.data(), (UINT)idx.size(), m);
-    gravityGunMesh = m;
+    // Last-resort placeholder if the GLB is missing/invalid: a simple stone
+    // cube, drawn through the normal held-block path (see DrawHeldItem).
+    gravityGunMesh = GetHeldCubeMesh(B_Stone);
     return gravityGunMesh;
+}
+
+void Renderer::LoadPortalGunAssets() {
+    if (portalGunAssetsLoaded) return;
+    portalGunAssetsLoaded = true;
+
+    tinygltf::Model model;
+    tinygltf::TinyGLTF loader;
+    std::string err, warn;
+    const char* paths[] = {
+        "assets/models/portal_gun_not_mine.glb",
+        "../assets/models/portal_gun_not_mine.glb",
+    };
+    bool loaded = false;
+    for (const char* path : paths) {
+        err.clear(); warn.clear();
+        if (loader.LoadBinaryFromFile(&model, &err, &warn, path)) {
+            loaded = true;
+            break;
+        }
+        LogError("LoadBinaryFromFile('%s') failed: %s", path, err.c_str());
+    }
+    if (!loaded) {
+        LogError("Portal-gun GLB could not be loaded; using fallback cube");
+    }
+
+    struct RawPortalVertex {
+        float3 p;
+        float3 n;
+        float2 uv;
+        int mat;
+    };
+    std::vector<RawPortalVertex> rawVerts;
+    std::vector<uint32_t> rawIdx;
+
+    if (loaded) {
+        for (const auto& mesh : model.meshes) {
+            for (const auto& prim : mesh.primitives) {
+                if (prim.mode != TINYGLTF_MODE_TRIANGLES && prim.mode != -1) continue;
+                auto posIt = prim.attributes.find("POSITION");
+                auto nrmIt = prim.attributes.find("NORMAL");
+                auto uvIt = prim.attributes.find("TEXCOORD_0");
+                if (posIt == prim.attributes.end() || prim.indices < 0) continue;
+
+                std::vector<float3> positions;
+                std::vector<float3> normals;
+                std::vector<float2> uvs;
+                std::vector<uint32_t> indices;
+                if (!ReadVec3Attrib(model, posIt->second, positions)) continue;
+                if (nrmIt != prim.attributes.end()) ReadVec3Attrib(model, nrmIt->second, normals);
+                if (uvIt != prim.attributes.end()) ReadVec2Attrib(model, uvIt->second, uvs);
+                if (!ReadScalarIndices(model, prim.indices, indices)) continue;
+                if (positions.empty() || indices.empty()) continue;
+                if (normals.size() != positions.size()) normals.assign(positions.size(), float3{0.0f, 1.0f, 0.0f});
+                if (uvs.size() != positions.size()) uvs.assign(positions.size(), float2{0.0f, 0.0f});
+
+                int matIdx = (prim.material >= 0 && prim.material < (int)model.materials.size()) ? prim.material : 0;
+                uint32_t base = (uint32_t)rawVerts.size();
+                for (size_t i = 0; i < positions.size(); i++)
+                    rawVerts.push_back({ positions[i], normals[i], uvs[i], matIdx });
+                for (uint32_t idx : indices)
+                    rawIdx.push_back(base + idx);
+            }
+        }
+    }
+
+    if (!rawVerts.empty() && !rawIdx.empty()) {
+        portalGunGltfValid = true;
+        // Re-orient the source asset to the held-item convention (+X barrel,
+        // +Y up). The portal-gun model is stored with the barrel along +Y, so
+        // newX = oldY, newY = oldZ, newZ = oldX.
+        float3 mn = { FLT_MAX, FLT_MAX, FLT_MAX };
+        float3 mx = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+        for (const auto& v : rawVerts) {
+            float3 rp = { v.p.y, v.p.z, v.p.x };
+            mn.x = std::min(mn.x, rp.x); mn.y = std::min(mn.y, rp.y); mn.z = std::min(mn.z, rp.z);
+            mx.x = std::max(mx.x, rp.x); mx.y = std::max(mx.y, rp.y); mx.z = std::max(mx.z, rp.z);
+        }
+        float3 center = { (mn.x + mx.x) * 0.5f, (mn.y + mx.y) * 0.5f, (mn.z + mx.z) * 0.5f };
+        float spanX = mx.x - mn.x, spanY = mx.y - mn.y, spanZ = mx.z - mn.z;
+        float maxSpan = std::max(spanX, std::max(spanY, spanZ));
+        float invMaxSpan = maxSpan > 1e-6f ? 1.4f / maxSpan : 1.0f;
+        float3 heroLight = Normalize({ 0.35f, 0.70f, 0.80f });
+
+        std::vector<uint32_t> remap(rawVerts.size(), UINT32_MAX);
+        std::vector<uint8_t> isBlend(rawVerts.size(), 0);
+        portalGunCpuVerts.clear();
+        portalGunCpuIdx.clear();
+        portalGunBlendCpuVerts.clear();
+        portalGunBlendCpuIdx.clear();
+
+        for (size_t i = 0; i < rawVerts.size(); i++) {
+            const auto& v = rawVerts[i];
+            float3 rp = { v.p.y, v.p.z, v.p.x };
+            float3 rn = Normalize({ v.n.y, v.n.z, v.n.x });
+            float3 p = { (rp.x - center.x) * invMaxSpan,
+                         (rp.y - center.y) * invMaxSpan,
+                         (rp.z - center.z) * invMaxSpan };
+            float ndl = std::max(0.0f, Dot(rn, heroLight));
+            float bright = 0.45f + 0.55f * ndl;
+
+            const tinygltf::Material& mat = model.materials[rawVerts[i].mat];
+            const std::vector<double>& cf = mat.pbrMetallicRoughness.baseColorFactor;
+            float r = cf.size() > 0 ? (float)cf[0] : 1.0f;
+            float g = cf.size() > 1 ? (float)cf[1] : 1.0f;
+            float b = cf.size() > 2 ? (float)cf[2] : 1.0f;
+            float a = cf.size() > 3 ? (float)cf[3] : 1.0f;
+            bool blend = (mat.alphaMode == "BLEND") || a < 0.999f;
+
+            HeldColorVertex cv;
+            cv.x = p.x; cv.y = p.y; cv.z = p.z;
+            cv.u = v.uv.x; cv.v = v.uv.y;
+            cv.r = r * bright; cv.g = g * bright; cv.b = b * bright; cv.a = a;
+            if (blend) {
+                remap[i] = (uint32_t)portalGunBlendCpuVerts.size();
+                isBlend[i] = 1;
+                portalGunBlendCpuVerts.push_back(cv);
+            } else {
+                remap[i] = (uint32_t)portalGunCpuVerts.size();
+                isBlend[i] = 0;
+                portalGunCpuVerts.push_back(cv);
+            }
+        }
+
+        for (uint32_t idx : rawIdx) {
+            if (idx >= remap.size()) continue;
+            uint32_t dst = remap[idx];
+            if (dst == UINT32_MAX) continue;
+            if (isBlend[idx]) portalGunBlendCpuIdx.push_back(dst);
+            else portalGunCpuIdx.push_back(dst);
+        }
+    }
+
+    // If the GLB did not yield usable geometry, create a simple white cube so
+    // the portal-gun path still has a mesh to draw.
+    if (portalGunCpuVerts.empty() && portalGunBlendCpuVerts.empty()) {
+        portalGunCpuVerts.clear();
+        portalGunCpuIdx.clear();
+        for (int f = 0; f < 6; f++) {
+            uint32_t base = (uint32_t)portalGunCpuVerts.size();
+            for (int k = 0; k < 4; k++) {
+                HeldColorVertex cv;
+                cv.x = kCubeCorners[f][k].x;
+                cv.y = kCubeCorners[f][k].y;
+                cv.z = kCubeCorners[f][k].z;
+                cv.u = (k == 0 || k == 3) ? 0.0f : 1.0f;
+                cv.v = (k == 0 || k == 1) ? 0.0f : 1.0f;
+                cv.r = 0.9f; cv.g = 0.9f; cv.b = 0.9f; cv.a = 1.0f;
+                portalGunCpuVerts.push_back(cv);
+            }
+            portalGunCpuIdx.push_back(base + 0);
+            portalGunCpuIdx.push_back(base + 1);
+            portalGunCpuIdx.push_back(base + 2);
+            portalGunCpuIdx.push_back(base + 0);
+            portalGunCpuIdx.push_back(base + 2);
+            portalGunCpuIdx.push_back(base + 3);
+        }
+    }
+
+    LogError("Portal-gun GLB loaded: %zu opaque verts, %zu opaque idx, %zu blend verts, %zu blend idx",
+             portalGunCpuVerts.size(), portalGunCpuIdx.size(),
+             portalGunBlendCpuVerts.size(), portalGunBlendCpuIdx.size());
 }
 
 GpuMesh& Renderer::GetPortalGunMesh() {
     if (portalGunMesh.indexCount != 0) return portalGunMesh;
+    if (!portalGunAssetsLoaded) LoadPortalGunAssets();
 
-    // Procedurally assembled portal gun: white/blue sci-fi housing with a
-    // distinctive triple-prong muzzle, matching the held-item orientation
-    // (+X barrel, +Y up, -Y grip).
-    std::vector<WorldVertex> verts;
-    std::vector<uint32_t> idx;
-    verts.reserve(24 * 8);
-    idx.reserve(36 * 8);
-
-    auto addBox = [&](float x0, float y0, float z0, float x1, float y1, float z1, int tile) {
-        float u0, v0, u1, v1;
-        g_atlas.TileUV(tile, u0, v0, u1, v1);
-        float uv[4][2] = { { u0, v0 }, { u1, v0 }, { u1, v1 }, { u0, v1 } };
-        float3 corners[6][4];
-        for (int f = 0; f < 6; f++)
-            for (int k = 0; k < 4; k++) {
-                corners[f][k] = {
-                    x0 + (kCubeCorners[f][k].x + 0.5f) * (x1 - x0),
-                    y0 + (kCubeCorners[f][k].y + 0.5f) * (y1 - y0),
-                    z0 + (kCubeCorners[f][k].z + 0.5f) * (z1 - z0),
-                };
-            }
-        for (int f = 0; f < 6; f++) {
-            uint32_t base = (uint32_t)verts.size();
-            for (int k = 0; k < 4; k++) {
-                WorldVertex wv;
-                wv.x = corners[f][k].x;
-                wv.y = corners[f][k].y;
-                wv.z = corners[f][k].z;
-                wv.u = uv[k][0];
-                wv.v = uv[k][1];
-                wv.bright = kFaceShade[f];
-                verts.push_back(wv);
-            }
-            idx.push_back(base + 0);
-            idx.push_back(base + 1);
-            idx.push_back(base + 2);
-            idx.push_back(base + 0);
-            idx.push_back(base + 2);
-            idx.push_back(base + 3);
-        }
-    };
-
-    // Main white body.
-    addBox(-0.42f, -0.16f, -0.16f, 0.40f, 0.16f, 0.16f, T_White);
-    // Dark barrel core extending forward (+X).
-    addBox(0.36f, -0.07f, -0.07f, 0.80f, 0.07f, 0.07f, T_IronOre);
-    // Triple prong muzzle (one up, one down, one side), marking it as a portal gun.
-    addBox(0.78f, 0.06f, -0.05f, 0.98f, 0.10f, 0.05f, T_DiamondOre);
-    addBox(0.78f, -0.10f, -0.05f, 0.98f, -0.06f, 0.05f, T_DiamondOre);
-    addBox(0.78f, -0.05f, 0.06f, 0.98f, 0.05f, 0.10f, T_GoldOre);
-    // Grip down and slightly back.
-    addBox(-0.28f, -0.42f, -0.09f, -0.04f, -0.16f, 0.09f, T_Cobblestone);
-    // Rounded rear cap (blue glass, hints at the energy cell).
-    addBox(-0.50f, -0.10f, -0.10f, -0.42f, 0.10f, 0.10f, T_Ice);
+    if (!portalGunCpuVerts.empty()) {
+        GpuMesh m;
+        g_gpu.UploadMesh(portalGunCpuVerts.data(), (UINT)sizeof(HeldColorVertex),
+                         (UINT)portalGunCpuVerts.size(),
+                         portalGunCpuIdx.data(), (UINT)portalGunCpuIdx.size(), m);
+        portalGunMesh = m;
+        return portalGunMesh;
+    }
 
     GpuMesh m;
-    g_gpu.UploadMesh(verts.data(), (UINT)sizeof(WorldVertex), (UINT)verts.size(),
-                     idx.data(), (UINT)idx.size(), m);
+    HeldColorVertex v = { 0,0,0,0,0,0.9f,0.9f,0.9f,1.0f };
+    uint32_t idx = 0;
+    g_gpu.UploadMesh(&v, (UINT)sizeof(HeldColorVertex), 1, &idx, 1, m);
     portalGunMesh = m;
     return portalGunMesh;
+}
+
+GpuMesh& Renderer::GetPortalGunBlendMesh() {
+    if (portalGunBlendMesh.indexCount != 0) return portalGunBlendMesh;
+    if (!portalGunAssetsLoaded) LoadPortalGunAssets();
+
+    if (!portalGunBlendCpuVerts.empty()) {
+        GpuMesh m;
+        g_gpu.UploadMesh(portalGunBlendCpuVerts.data(), (UINT)sizeof(HeldColorVertex),
+                         (UINT)portalGunBlendCpuVerts.size(),
+                         portalGunBlendCpuIdx.data(), (UINT)portalGunBlendCpuIdx.size(), m);
+        portalGunBlendMesh = m;
+        return portalGunBlendMesh;
+    }
+
+    // No blend geometry: return the opaque mesh so the draw call can be skipped
+    // by the caller (indexCount will be zero).
+    portalGunBlendMesh = GetPortalGunMesh();
+    return portalGunBlendMesh;
 }
 
 GpuMesh& Renderer::GetPortalQuadMesh() {
@@ -1214,23 +1604,57 @@ void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held,
     auto* cmd = g_gpu.cmdList.Get();
     float W = (float)g_gpu.width, H = (float)g_gpu.height;
 
-    // Bottom-right square viewport, flush with the screen edge (no margin).
-    float S = std::min(W, H) * 0.28f;
-    float vx = W - S;
-    float vy = H - S;
-    D3D12_VIEWPORT vp = { vx, vy, S, S, 0.0f, 1.0f };
-    D3D12_RECT sr = { (LONG)vx, (LONG)vy, (LONG)(vx + S), (LONG)(vy + S) };
+    // The gravity gun normally uses the glTF model and its own PSO (base color
+    // through t0, emissive through t1, both sampled with the linear clamp
+    // sampler). If the GLB failed to load, fall back to a placeholder cube drawn
+    // through the standard held-block path (atlas t0 / nearest sampler).
+    bool gltfGun = gravityGun && !gravityGunCpuVerts.empty();
+    bool gltfPortalGun = portalGun && portalGunGltfValid && !portalGunCpuVerts.empty();
+    bool native = (g_gpu.sceneWidth == g_gpu.width && g_gpu.sceneHeight == g_gpu.height);
+
+    // All held items (blocks, plants, guns) are first-person viewmodels now:
+    // full-screen viewport, no scissor box, no bottom-right HUD square.
+    D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)g_gpu.width, (float)g_gpu.height, 0.0f, 1.0f };
+    D3D12_RECT sr = { 0, 0, (LONG)g_gpu.width, (LONG)g_gpu.height };
     cmd->RSSetViewports(1, &vp);
     cmd->RSSetScissorRects(1, &sr);
 
-    // The back-buffer depth has not been used since the scene rendered into its
-    // own depth target; clear it so the held cube depth-tests against itself.
-    cmd->ClearDepthStencilView(g_gpu.dsvHeap->GetCPUDescriptorHandleForHeapStart(),
-                               D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    // Keep the native scene depth when rendering directly to the back buffer so
+    // the world naturally occludes the viewmodel. If the scene was rendered
+    // offscreen and blitted, clear the back-buffer depth so the viewmodel only
+    // depth-tests against itself.
+    if (!native) {
+        cmd->ClearDepthStencilView(g_gpu.dsvHeap->GetCPUDescriptorHandleForHeapStart(),
+                                   D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    }
 
-    // Corner-view projection (identity view; the model is already in view space).
-    mat4 proj = PerspectiveFovLH(60.0f * (float)M_PI / 180.0f, 1.0f, 0.05f, 10.0f);
-    mat4 viewProj = MatMul(proj, held.model);
+    // First-person viewmodel projection matches the main camera.
+    mat4 proj = PerspectiveFovLH(70.0f * (float)M_PI / 180.0f,
+                                 (float)g_gpu.width / (float)g_gpu.height, 0.1f, 2000.0f);
+    mat4 model = held.model;
+    if (gltfGun) {
+        const float deg = (float)M_PI / 180.0f;
+        mat4 userRot = MatMul(RotateXMat(g_gravityGunPitch * deg),
+                              MatMul(RotateYMat(g_gravityGunYaw * deg),
+                                     RotateZMat(g_gravityGunRoll * deg)));
+        model = MatMul(held.model, MatMul(ScaleMat(g_gravityGunScale), userRot));
+        model = MatMul(TranslateMat({ g_gravityGunOffsetX, g_gravityGunOffsetY, 0.0f }), model);
+    } else if (gltfPortalGun) {
+        const float deg = (float)M_PI / 180.0f;
+        mat4 userRot = MatMul(RotateXMat(g_portalGunPitch * deg),
+                              MatMul(RotateYMat(g_portalGunYaw * deg),
+                                     RotateZMat(g_portalGunRoll * deg)));
+        model = MatMul(held.model, MatMul(ScaleMat(g_portalGunScale), userRot));
+        model = MatMul(TranslateMat({ g_portalGunOffsetX, g_portalGunOffsetY, 0.0f }), model);
+    } else if (!gravityGun && !portalGun) {
+        const float deg = (float)M_PI / 180.0f;
+        mat4 userRot = MatMul(RotateXMat(g_heldBlockPitch * deg),
+                              MatMul(RotateYMat(g_heldBlockYaw * deg),
+                                     RotateZMat(g_heldBlockRoll * deg)));
+        model = MatMul(held.model, MatMul(ScaleMat(g_heldBlockScale), userRot));
+        model = MatMul(TranslateMat({ g_heldBlockOffsetX, g_heldBlockOffsetY, 0.0f }), model);
+    }
+    mat4 viewProj = MatMul(proj, model);
 
     FrameConstants* bcb = g_gpu.BlockProjCb();
     memset(bcb, 0, sizeof(FrameConstants));
@@ -1251,19 +1675,47 @@ void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held,
     cmd->SetGraphicsRootDescriptorTable(2, g_gpu.srvHeap->GetGPUDescriptorHandleForHeapStart());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    GpuMesh& m = gravityGun ? GetGravityGunMesh()
-                 : portalGun ? GetPortalGunMesh()
-                 : def.cross ? GetHeldCrossMesh(blockId)
-                 : GetHeldCubeMesh(blockId);
-    ID3D12PipelineState* pso = (gravityGun || portalGun) ? psoHeldOpaque.Get()
-                               : def.cross ? psoHeldCutout.Get()
-                               : def.transparent ? psoHeldTranslucent.Get()
-                               : psoHeldOpaque.Get();
-    cmd->SetPipelineState(pso);
-    cmd->IASetVertexBuffers(0, 1, &m.vbv);
-    cmd->IASetIndexBuffer(&m.ibv);
-    cmd->DrawIndexedInstanced((UINT)m.indexCount, 1, 0, 0, 0);
-    stats.totalDrawCalls++;
+    if (gltfGun) {
+        cmd->SetGraphicsRootDescriptorTable(2, g_gpu.SrvGpu(GpuContext::kModelTextureSrvBase));
+        cmd->SetGraphicsRootDescriptorTable(3, g_gpu.SrvGpu(GpuContext::kModelTextureSrvBase + 1));
+    }
+
+    if (portalGun) {
+        // Portal-gun GLB: opaque materials first, then the alpha-blended glass
+        // parts on top. Both use the per-vertex color shader.
+        GpuMesh& mo = GetPortalGunMesh();
+        if (mo.indexCount != 0) {
+            cmd->SetPipelineState(psoHeldColorOpaque.Get());
+            cmd->IASetVertexBuffers(0, 1, &mo.vbv);
+            cmd->IASetIndexBuffer(&mo.ibv);
+            cmd->DrawIndexedInstanced((UINT)mo.indexCount, 1, 0, 0, 0);
+            stats.totalDrawCalls++;
+        }
+        if (!portalGunBlendCpuVerts.empty()) {
+            GpuMesh& mb = GetPortalGunBlendMesh();
+            if (mb.indexCount != 0) {
+                cmd->SetPipelineState(psoHeldColorBlend.Get());
+                cmd->IASetVertexBuffers(0, 1, &mb.vbv);
+                cmd->IASetIndexBuffer(&mb.ibv);
+                cmd->DrawIndexedInstanced((UINT)mb.indexCount, 1, 0, 0, 0);
+                stats.totalDrawCalls++;
+            }
+        }
+    } else {
+        GpuMesh& m = gravityGun ? GetGravityGunMesh()
+                     : def.cross ? GetHeldCrossMesh(blockId)
+                     : GetHeldCubeMesh(blockId);
+        ID3D12PipelineState* pso = gltfGun ? psoGravityGun.Get()
+                                   : gravityGun ? psoHeldOpaque.Get()
+                                   : def.cross ? psoHeldCutout.Get()
+                                   : def.transparent ? psoHeldTranslucent.Get()
+                                   : psoHeldOpaque.Get();
+        cmd->SetPipelineState(pso);
+        cmd->IASetVertexBuffers(0, 1, &m.vbv);
+        cmd->IASetIndexBuffer(&m.ibv);
+        cmd->DrawIndexedInstanced((UINT)m.indexCount, 1, 0, 0, 0);
+        stats.totalDrawCalls++;
+    }
 }
 
 void Renderer::DrawGrenadeSceneElements(const SceneState& sc, const GrenadeVisualState* gv) {

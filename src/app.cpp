@@ -6,12 +6,15 @@ static App* s_app = nullptr;
 
 bool App::Init(HINSTANCE hInst, int nCmdShow, int width_, int height_,
                bool screenshotMode_, const char* screenshotPath_, uint32_t seed,
-               float opacity, float renderScale_, bool selftestMode_) {
+               float opacity, float renderScale_, bool selftestMode_,
+               bool portalShotMode_) {
     width = width_;
     height = height_;
     screenshotMode = screenshotMode_;
     selftestMode = selftestMode_;
+    portalShotMode = portalShotMode_;
     if (selftestMode) screenshotMode = true;   // self-test is headless (no visible window)
+    if (portalShotMode) screenshotMode = true; // portal shot is headless too
     if (screenshotPath_) screenshotPath = screenshotPath_;
     s_app = this;
 
@@ -173,6 +176,8 @@ void App::BuildScene(SceneState& sc) {
     sc.viewProj = MatMul(proj, view);
     sc.invViewProj = MatInverse(sc.viewProj);
     sc.camPos = player.EyePos();
+    sc.fogOrigin = sc.camPos;   // main scene: fog/culling anchored to the camera
+    sc.clipPlane[0] = sc.clipPlane[1] = sc.clipPlane[2] = sc.clipPlane[3] = 0.0f;
     ComputeSky(dayTime, sc);
     sc.fogEnd = (world.renderDistance - 1) * CHUNK_X * 0.85f;
     sc.fogStart = sc.fogEnd * 0.25f;
@@ -607,6 +612,95 @@ void App::RunScreenshot() {
     fprintf(stdout, "Wrote screenshot to %s\n", screenshotPath.c_str());
 }
 
+void App::RunPortalShot() {
+    // Headless portal-rendering verification. Builds two floating walls with a
+    // blue portal on wall A and an orange portal on wall B, a floor + a block in
+    // front of B, then places the player far from A looking through it.
+    // Usage: minecraft.exe --portaltest out.png
+    int pcx = 0, pcz = 0;
+    g_gpu.BeginFrame();
+    world.BuildInitial(pcx, pcz);
+
+    const int gz = 40;
+    const int wy = 100;                 // floating, far above terrain
+    const int ax = 60, bx2 = 72;        // the two portal walls
+
+    // Floor spanning both walls and the room beyond B (so the player and the
+    // block have ground).
+    for (int x = ax - 4; x <= bx2 + 7; x++)
+        for (int dz = -3; dz <= 3; dz++)
+            world.SetBlock(x, wy - 1, gz + dz, B_Stone);
+
+    auto buildWall = [&](int wx) {
+        for (int dy = 0; dy <= 2; dy++)
+            for (int dz = -1; dz <= 1; dz++)
+                world.SetBlock(wx, wy + dy, gz + dz, B_Stone);
+    };
+    buildWall(ax);
+    buildWall(bx2);
+
+    // An enclosed room east of portal B (back wall + side walls), so the far
+    // portal's surroundings are clearly visible through the near portal.
+    int roomX = bx2 + 6;                 // back wall
+    for (int dy = 0; dy <= 2; dy++)
+        for (int dz = -2; dz <= 2; dz++)
+            world.SetBlock(roomX, wy + dy, gz + dz, B_Stone);
+    for (int x = bx2 + 1; x <= roomX - 1; x++)
+        for (int dy = 0; dy <= 2; dy++) {
+            world.SetBlock(x, wy + dy, gz - 2, B_Stone);   // north side wall
+            world.SetBlock(x, wy + dy, gz + 2, B_Stone);   // south side wall
+        }
+
+    // A grass block in the middle of the room, one block off the back of portal B
+    // (its west face is exposed, so it is clearly visible through the portal).
+    world.SetBlock(bx2 + 2, wy, gz, B_Grass);
+
+    // Rebuild the meshes for every dirty chunk touched by the edits above.
+    for (auto& kv : world.chunks) {
+        Chunk& c = *kv.second;
+        if (c.dirty && world.NeighborsReady(c.cx, c.cz)) {
+            world.BuildChunkMesh(c);
+            c.dirty = false;
+        }
+    }
+
+    // Blue portal on wall A's west (-X) face, orange on wall B's east (+X) face.
+    float3 nBlue = { -1.0f, 0.0f, 0.0f };
+    float3 nOrange = { 1.0f, 0.0f, 0.0f };
+    portals.Place(PC_Blue,  { (float)ax - 0.05f, (float)wy + 0.9f, (float)gz + 0.5f }, nBlue);
+    portals.Place(PC_Orange, { (float)bx2 + 1.0f + 0.05f, (float)wy + 0.9f, (float)gz + 0.5f }, nOrange);
+
+    // Player far west of A (d ~= 30 blocks), eye at portal height, looking +X
+    // through the blue portal.
+    player.pos = { (float)ax - 30.0f, (float)wy + 0.9f - 1.62f, (float)gz + 0.5f };
+    player.yaw = (float)(M_PI / 2.0);
+    player.pitch = 0.0f;
+
+    fprintf(stdout, "[portaltest] player=(%.1f,%.1f,%.1f) eye=(%.1f,%.1f,%.1f) blue=(%.1f,%.1f,%.1f) orange=(%.1f,%.1f,%.1f)\n",
+        player.pos.x, player.pos.y, player.pos.z,
+        player.EyePos().x, player.EyePos().y, player.EyePos().z,
+        portals.Get(PC_Blue).center.x, portals.Get(PC_Blue).center.y, portals.Get(PC_Blue).center.z,
+        portals.Get(PC_Orange).center.x, portals.Get(PC_Orange).center.y, portals.Get(PC_Orange).center.z);
+
+    SceneState sc;
+    BuildScene(sc);
+
+    HeldItemTransform held;
+    ComputeHeldTransform(held, 0.0f);
+
+    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, false, false, &portals);
+    std::vector<uint8_t> rgba;
+    if (!g_gpu.ReadBackBuffer(rgba)) {
+        fprintf(stderr, "Readback failed\n");
+        return;
+    }
+    if (!WritePNG(screenshotPath.c_str(), rgba.data(), width, height)) {
+        fprintf(stderr, "Failed to write %s\n", screenshotPath.c_str());
+        return;
+    }
+    fprintf(stdout, "Wrote portal screenshot to %s\n", screenshotPath.c_str());
+}
+
 void App::RunSelfTest() {
     int pcx = (int)floorf(player.pos.x / CHUNK_X);
     int pcz = (int)floorf(player.pos.z / CHUNK_Z);
@@ -889,6 +983,10 @@ void App::RunSelfTest() {
 int App::Run() {
     if (selftestMode) {
         RunSelfTest();
+        return 0;
+    }
+    if (portalShotMode) {
+        RunPortalShot();
         return 0;
     }
     if (screenshotMode) {

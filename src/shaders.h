@@ -14,6 +14,8 @@ cbuffer Frame : register(b0) {
     float4 misc;        // x=fogStart, y=fogEnd, z=time, w=sunIntensity
     float4 ambient;     // rgb ambient floor
     float4 playerLight; // xyz = player light color, w = radius
+    float4 clipPlane;   // xyz = world-space plane normal (kept half-space), w = -dot(n, point)
+    float4 fogOrigin;   // xyz = reference point for distance fog (exit portal center in portal views)
 };
 
 cbuffer Draw : register(b1) {
@@ -26,6 +28,17 @@ cbuffer Draw : register(b1) {
 
 Texture2D tex : register(t0);
 SamplerState samp : register(s0);
+Texture2D portalTex : register(t1);
+SamplerState portalSamp : register(s1);
+
+// Clip a world-space point against the optional portal plane. Returns true if
+// the point is kept. Disabled when clipPlane.xyz is (near) zero.
+bool ClipWorldPosition(float3 worldPos) {
+    if (dot(clipPlane.xyz, clipPlane.xyz) < 1e-6)
+        return true;
+    float d = dot(clipPlane.xyz, worldPos) + clipPlane.w;
+    return d >= 0.0;
+}
 
 // The player becomes a point light at night: a warm glow that fades in as the
 // sun sets and falls off smoothly out to playerLight.w (radius in blocks).
@@ -78,8 +91,9 @@ PSIn VSMain_Block(VSIn i) {
 }
 
 float4 PSMain_World(PSIn i) : SV_TARGET {
+    if (!ClipWorldPosition(i.worldPos)) discard;
     float4 c = tex.Sample(samp, i.uv);
-    float dist = distance(i.worldPos, cameraPos.xyz);
+    float dist = distance(i.worldPos, fogOrigin.xyz);
     float fog = saturate((dist - misc.x) / max(1e-4, (misc.y - misc.x)));
     float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
     float3 lit = c.rgb * i.bright * light;
@@ -89,9 +103,10 @@ float4 PSMain_World(PSIn i) : SV_TARGET {
 
 // Cutout version: discards fully transparent pixels (plants).
 float4 PSMain_Cutout(PSIn i) : SV_TARGET {
+    if (!ClipWorldPosition(i.worldPos)) discard;
     float4 c = tex.Sample(samp, i.uv);
     if (c.a < 0.5) discard;
-    float dist = distance(i.worldPos, cameraPos.xyz);
+    float dist = distance(i.worldPos, fogOrigin.xyz);
     float fog = saturate((dist - misc.x) / max(1e-4, (misc.y - misc.x)));
     float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
     float3 lit = c.rgb * i.bright * light;
@@ -101,8 +116,9 @@ float4 PSMain_Cutout(PSIn i) : SV_TARGET {
 
 // ---------------- Water (translucent) ----------------
 float4 PSMain_Water(PSIn i) : SV_TARGET {
+    if (!ClipWorldPosition(i.worldPos)) discard;
     float4 c = tex.Sample(samp, i.uv);
-    float dist = distance(i.worldPos, cameraPos.xyz);
+    float dist = distance(i.worldPos, fogOrigin.xyz);
     float fog = saturate((dist - misc.x) / max(1e-4, (misc.y - misc.x)));
     float3 light = ambient.rgb + sunColor.rgb * misc.w + PlayerLight(i.worldPos);
     float3 lit = c.rgb * i.bright * light;
@@ -115,7 +131,18 @@ float4 PSMain_Water(PSIn i) : SV_TARGET {
 // rotCol0/1/2 = orientation); outputs a flat tinted translucent color so the
 // portal opening reads as a clearly visible blue/orange surface.
 float4 PSMain_Portal(PSIn i) : SV_TARGET {
+    if (!ClipWorldPosition(i.worldPos)) discard;
     return float4(tint.rgb, tint.a);
+}
+
+// Portal opening that samples a recursive render target (portalTex, t1) using
+// a linear clamped sampler (s1). The sampled view is shown UNMODIFIED (no tint
+// multiply — that would wash the whole scene in the portal's color like a
+// tinted mirror); only alpha is modulated.
+float4 PSMain_PortalTex(PSIn i) : SV_TARGET {
+    if (!ClipWorldPosition(i.worldPos)) discard;
+    float4 c = portalTex.Sample(portalSamp, i.uv);
+    return float4(c.rgb, tint.a);
 }
 
 // ---------------- Held block (bottom-right HUD preview) ----------------

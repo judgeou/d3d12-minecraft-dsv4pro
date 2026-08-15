@@ -12,7 +12,8 @@ class App {
 public:
     bool Init(HINSTANCE hInst, int nCmdShow, int width, int height,
               bool screenshotMode, const char* screenshotPath, uint32_t seed,
-              float opacity, float renderScale, bool selftestMode);
+              float opacity, float renderScale, bool selftestMode,
+              bool portalShotMode);
     int Run();
     void Shutdown();
 
@@ -27,6 +28,7 @@ private:
     void ComputeHeldTransform(HeldItemTransform& out, float dt);
     void Tick();
     void RunScreenshot();
+    void RunPortalShot();
     void RunSelfTest();
     void CaptureMouse();
     void ReleaseMouse();
@@ -42,6 +44,7 @@ private:
     HWND hwnd = nullptr;
     bool screenshotMode = false;
     bool selftestMode = false;
+    bool portalShotMode = false;
     std::string screenshotPath;
     int width = 1280, height = 720;
 

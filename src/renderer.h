@@ -7,6 +7,10 @@
 
 struct SceneState {
     float3 camPos;
+    float3 fogOrigin;   // world position used for distance fog AND chunk culling.
+                        // Main scene: == camPos. Portal view: == destination
+                        // portal center, so the far portal's surroundings are not
+                        // fogged/culled by the player's distance from the near one.
     mat4 viewProj;
     mat4 invViewProj;
     float3 sunDir;
@@ -17,6 +21,8 @@ struct SceneState {
     float time;
     float3 playerLightColor;   // player "glow" light color (warm, night)
     float playerLightRadius;   // how far the player light reaches (blocks)
+    float clipPlane[4];        // world-space clip plane (xyz normal, w = -dot(n,p));
+                               // zero normal disables clipping
 };
 
 // Compute sky/sun/fog colors from the time of day (0..1).
@@ -48,6 +54,7 @@ public:
     ComPtr<ID3D12PipelineState> psoBlockOpaque, psoBlockTranslucent;
     ComPtr<ID3D12PipelineState> psoHeldOpaque, psoHeldCutout, psoHeldTranslucent;
     ComPtr<ID3D12PipelineState> psoPortal;
+    ComPtr<ID3D12PipelineState> psoPortalTex;
     ComPtr<ID3D12RootSignature> blitRootSignature;
 
     ComPtr<ID3D12Resource> uiVB[GpuContext::kMaxFrameCount];
@@ -65,6 +72,33 @@ private:
     void BlitScene();
     void DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId, bool gravityGun, bool portalGun);
     void DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount);
+
+    // ---------- Portal recursive rendering ----------
+    // Depth of the recursive portal view (2 = a portal inside a portal).
+    static constexpr int kPortalDepth = 2;
+    // Render the world using `sc`'s camera into `color`'s portal target buffer
+    // `writeBuf`. World fragments are clipped against `sc`'s clipPlane (the exit
+    // portal's plane). The source portal (color) opening samples its own
+    // recursive view (`sampleSourceBuf`, or a flat fallback tint when < 0).
+    void RenderPortalView(World& world, const SceneState& sc, int color,
+                          int writeBuf, int sampleSourceBuf, const PortalSystem* portals);
+
+    // Build, from the main camera, a virtual camera that looks "through" the
+    // source portal `src` out of the destination portal `dst` (parallax: the
+    // player's eye is transported through the portal). Returns its view matrix
+    // and camera position, and sets the world-space keep-plane (the exit portal's
+    // plane) into `out.clipPlane`, which the shader uses to hide the exit wall.
+    void BuildPortalScene(const SceneState& mainSc, const Portal& src, const Portal& dst, SceneState& out) const;
+
+    // Draw the sky, chunk world (3 passes), and dynamic blocks for the current
+    // scene, honoring the frame constants already bound. Portal openings are
+    // NOT drawn here (handled separately so they can sample recursive textures).
+    void DrawWorldContents(World& world, const SceneState& sc);
+
+    // Draw a single portal's elliptical opening. When `sampleTex` is true the
+    // opening samples the portal's recursive view `sampleBuf` (t1/s1); otherwise
+    // it falls back to the flat blue/orange tint.
+    void DrawPortalOpening(const Portal& P, int color, bool sampleTex, int sampleBuf);
 
     // Unit-cube mesh per block type, used to draw falling/dynamic blocks.
     GpuMesh& GetBlockMesh(uint8_t blockId);

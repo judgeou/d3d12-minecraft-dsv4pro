@@ -8,6 +8,7 @@ int main() {
     uint32_t seed = 1337;
     bool screenshot = false;
     bool selftest = false;
+    bool portaltest = false;
     const char* shotPath = nullptr;
     float opacity = 1.0f;   // default opaque (same as before); --opacity 0.0=transparent .. 1.0=opaque
     float renderScale = 1.0f;   // 0.25 .. 2.0 of the window resolution
@@ -29,6 +30,9 @@ int main() {
             shotPath = args[++a].c_str();
         } else if (args[a] == "--selftest") {
             selftest = true;
+        } else if (args[a] == "--portaltest" && a + 1 < args.size()) {
+            portaltest = true;
+            shotPath = args[++a].c_str();
         } else if (args[a] == "--width" && a + 1 < args.size()) {
             width = atoi(args[++a].c_str());
         } else if (args[a] == "--height" && a + 1 < args.size()) {
@@ -43,7 +47,7 @@ int main() {
     }
 
     App app;
-    if (!app.Init(hInst, nCmdShow, width, height, screenshot, shotPath, seed, opacity, renderScale, selftest)) {
+    if (!app.Init(hInst, nCmdShow, width, height, screenshot, shotPath, seed, opacity, renderScale, selftest, portaltest)) {
         LogError("App::Init failed (see earlier entries for the specific cause)");
         MessageBoxA(nullptr, "Failed to initialize the application.", "Error", MB_ICONERROR);
         return 1;

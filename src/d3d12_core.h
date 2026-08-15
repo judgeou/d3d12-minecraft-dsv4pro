@@ -2,8 +2,9 @@
 #include "common.h"
 #include "math3d.h"
 
-// Matches the HLSL cbuffer Frame (register b0). 272 bytes of data, padded to
-// 512 by alignas(256) to match the HLSL cbuffer's 256-byte alignment.
+// Matches the HLSL cbuffer Frame (register b0). Two float4x4 + eleven float4
+// (304 bytes), padded to 512 by alignas(256) to match the HLSL cbuffer's
+// 256-byte alignment.
 struct alignas(256) FrameConstants {
     float viewProj[16];     // column-major
     float invViewProj[16];
@@ -16,6 +17,12 @@ struct alignas(256) FrameConstants {
     float misc[4];          // x=fogStart y=fogEnd z=time w=sunIntensity
     float ambient[4];
     float playerLight[4];   // xyz = player light color, w = radius
+    float clipPlane[4];     // xyz = world-space plane normal pointing to the kept
+                            // half-space, w = -dot(normal, point). When the normal
+                            // is zero, clipping is disabled (world fragments pass).
+    float fogOrigin[4];     // xyz = reference point for distance fog (and chunk
+                            // culling). Main scene: camera. Portal view: exit
+                            // portal center.
 };
 
 // Matches the HLSL cbuffer Draw (register b1). 80 bytes (5 x float4).
@@ -82,6 +89,18 @@ public:
     UINT sceneWidth = 0, sceneHeight = 0;
     float renderScale = 1.0f;
 
+    // Portal render targets (recursive portal views). Each portal color gets a
+    // ping-pong pair of RGBA8 color textures (RTV + SRV) with their own depth
+    // buffers, all rendered at the scene (render) resolution. Their SRVs live in
+    // the shared shader-visible `srvHeap` (after the atlas at slot 0) so a single
+    // `SetDescriptorHeaps` can bind both the atlas (t0) and a portal texture (t1).
+    static constexpr int kPortalColors = 2;
+    static constexpr int kPortalBuffers = 2;   // ping-pong read/write
+    ComPtr<ID3D12Resource> portalTarget[kPortalColors][kPortalBuffers];
+    ComPtr<ID3D12Resource> portalDepth[kPortalColors][kPortalBuffers];
+    ComPtr<ID3D12DescriptorHeap> portalRtvHeap;  // kPortalColors * kPortalBuffers RTVs
+    ComPtr<ID3D12DescriptorHeap> portalDsvHeap;  // kPortalColors * kPortalBuffers DSVs
+
     ComPtr<ID3D12Fence> fence;
     uint64_t fenceValues[kMaxFrameCount] = {};
     uint64_t fenceValue = 0;
@@ -90,15 +109,23 @@ public:
     HWND hwnd = nullptr;
     UINT width = 0, height = 0;
     UINT rtvDescSize = 0;
+    UINT dsvDescSize = 0;
+    UINT cbvSrvUavDescSize = 0;
     int frameIndex = 0;
 
     // Constant buffer (upload) persistent mapping.
-    // Per frame slot: [0..512) frame CB (perspective), [512..1024) UI projection
-    // CB, [1024..1536) held-block projection CB. Per-draw tint/flags are bound
-    // as root 32-bit constants (no aliasing).
+    // Per frame slot (512 bytes each): [0] main-scene frame CB, [512] UI
+    // projection, [1024] held-block projection, [1536] blue portal frame CB,
+    // [2048] orange portal frame CB. The two portal CBs are SEPARATE from the
+    // main frame CB: the recursive portal passes are recorded earlier in the
+    // same command list, and if they shared the main slot the main scene's
+    // FillFrameConstants would overwrite their viewProj/camPos/clipPlane before
+    // the GPU executes them (the GPU reads the final buffer contents, so every
+    // pass would render with the main camera -> "portal shows my own view").
+    // Per-draw tint/flags are bound as root 32-bit constants (no aliasing).
     ComPtr<ID3D12Resource> cbUpload;
     uint8_t* cbData = nullptr;
-    static const size_t kCbSlot = 1536;
+    static const size_t kCbSlot = 2560;
     D3D12_GPU_VIRTUAL_ADDRESS cbGpuBase = 0;
 
     // Pending upload resources kept alive until their frame fence completes.
@@ -130,9 +157,11 @@ public:
     D3D12_GPU_VIRTUAL_ADDRESS FrameCbGpu() const { return cbGpuBase + (size_t)frameIndex * kCbSlot; }
     D3D12_GPU_VIRTUAL_ADDRESS UiProjGpu() const { return cbGpuBase + (size_t)frameIndex * kCbSlot + 512; }
     D3D12_GPU_VIRTUAL_ADDRESS BlockProjGpu() const { return cbGpuBase + (size_t)frameIndex * kCbSlot + 1024; }
+    D3D12_GPU_VIRTUAL_ADDRESS PortalCbGpu(int color) const { return cbGpuBase + (size_t)frameIndex * kCbSlot + 1536 + (size_t)color * 512; }
     FrameConstants* FrameCb() { return (FrameConstants*)(cbData + (size_t)frameIndex * kCbSlot); }
     FrameConstants* UiProjCb() { return (FrameConstants*)(cbData + (size_t)frameIndex * kCbSlot + 512); }
     FrameConstants* BlockProjCb() { return (FrameConstants*)(cbData + (size_t)frameIndex * kCbSlot + 1024); }
+    FrameConstants* PortalCb(int color) { return (FrameConstants*)(cbData + (size_t)frameIndex * kCbSlot + 1536 + (size_t)color * 512); }
 
     // Read back the current back buffer into CPU memory (RGBA8).
     bool ReadBackBuffer(std::vector<uint8_t>& rgbaOut);
@@ -142,9 +171,31 @@ public:
     D3D12_CPU_DESCRIPTOR_HANDLE SceneDsvCpu() const { return sceneDsvHeap->GetCPUDescriptorHandleForHeapStart(); }
     D3D12_GPU_DESCRIPTOR_HANDLE SceneSrvGpu() const { return sceneSrvHeap->GetGPUDescriptorHandleForHeapStart(); }
 
+    // Descriptor handles for a portal render target (color, buffer index).
+    bool PortalTargetsEnabled() const { return portalTarget[0][0] != nullptr; }
+    D3D12_CPU_DESCRIPTOR_HANDLE PortalRtvCpu(int color, int buf) const {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = portalRtvHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += (SIZE_T)(color * kPortalBuffers + buf) * rtvDescSize;
+        return h;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE PortalDsvCpu(int color, int buf) const {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = portalDsvHeap->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += (SIZE_T)(color * kPortalBuffers + buf) * dsvDescSize;
+        return h;
+    }
+    // GPU SRV handle for sampling a portal color texture (linear sampler s1).
+    // Portal SRVs occupy srvHeap slots 1..(1 + colors*buffers) right after the
+    // atlas at slot 0.
+    D3D12_GPU_DESCRIPTOR_HANDLE PortalSrvGpu(int color, int buf) const {
+        D3D12_GPU_DESCRIPTOR_HANDLE h = srvHeap->GetGPUDescriptorHandleForHeapStart();
+        h.ptr += (SIZE_T)(1 + color * kPortalBuffers + buf) * cbvSrvUavDescSize;
+        return h;
+    }
+
 private:
     void CreateDepthBuffer();
     void CreateSceneTarget();
+    void CreatePortalTargets();
     void WaitFence(uint64_t value);
     void RetireResource(ComPtr<ID3D12Resource>& res, uint64_t untilFence);
     void ReleaseRetiredResources();

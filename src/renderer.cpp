@@ -109,6 +109,29 @@ D3D12_BLEND_DESC AlphaBlend() {
 
 } // namespace
 
+// Fill the per-frame constant buffer (b0) from a scene state. Shared by the
+// main scene pass and every recursive portal-view pass (which differ only in
+// viewProj / camPos / clipPlane).
+static void FillFrameConstants(const SceneState& sc, FrameConstants* fc) {
+    memset(fc, 0, sizeof(FrameConstants));
+    SetMatColMajor(fc->viewProj, sc.viewProj);
+    SetMatColMajor(fc->invViewProj, sc.invViewProj);
+    fc->cameraPos[0] = sc.camPos.x; fc->cameraPos[1] = sc.camPos.y; fc->cameraPos[2] = sc.camPos.z; fc->cameraPos[3] = 1.0f;
+    fc->sunDir[0] = sc.sunDir.x; fc->sunDir[1] = sc.sunDir.y; fc->sunDir[2] = sc.sunDir.z; fc->sunDir[3] = 1.0f;
+    fc->sunColor[0] = sc.sunColor.x; fc->sunColor[1] = sc.sunColor.y; fc->sunColor[2] = sc.sunColor.z; fc->sunColor[3] = 1.0f;
+    fc->skyZenith[0] = sc.skyZenith.x; fc->skyZenith[1] = sc.skyZenith.y; fc->skyZenith[2] = sc.skyZenith.z; fc->skyZenith[3] = 1.0f;
+    fc->skyHorizon[0] = sc.skyHorizon.x; fc->skyHorizon[1] = sc.skyHorizon.y; fc->skyHorizon[2] = sc.skyHorizon.z; fc->skyHorizon[3] = 1.0f;
+    fc->fogColor[0] = sc.fogColor.x; fc->fogColor[1] = sc.fogColor.y; fc->fogColor[2] = sc.fogColor.z; fc->fogColor[3] = 1.0f;
+    fc->misc[0] = sc.fogStart; fc->misc[1] = sc.fogEnd; fc->misc[2] = sc.time; fc->misc[3] = sc.sunIntensity;
+    fc->ambient[0] = sc.ambient.x; fc->ambient[1] = sc.ambient.y; fc->ambient[2] = sc.ambient.z; fc->ambient[3] = 1.0f;
+    fc->playerLight[0] = sc.playerLightColor.x; fc->playerLight[1] = sc.playerLightColor.y;
+    fc->playerLight[2] = sc.playerLightColor.z; fc->playerLight[3] = sc.playerLightRadius;
+    fc->clipPlane[0] = sc.clipPlane[0]; fc->clipPlane[1] = sc.clipPlane[1];
+    fc->clipPlane[2] = sc.clipPlane[2]; fc->clipPlane[3] = sc.clipPlane[3];
+    fc->fogOrigin[0] = sc.fogOrigin.x; fc->fogOrigin[1] = sc.fogOrigin.y;
+    fc->fogOrigin[2] = sc.fogOrigin.z; fc->fogOrigin[3] = 1.0f;
+}
+
 void Renderer::Init() {
     // Generate the procedural atlas and upload it.
     g_atlas.Generate();
@@ -129,6 +152,7 @@ void Renderer::Init() {
     ComPtr<ID3DBlob> psHeldCutout = CompileShader("PSMain_HeldCutout", "ps_5_0");
     ComPtr<ID3DBlob> psHeldTrans = CompileShader("PSMain_HeldTranslucent", "ps_5_0");
     ComPtr<ID3DBlob> psPortal = CompileShader("PSMain_Portal", "ps_5_0");
+    ComPtr<ID3DBlob> psPortalTex = CompileShader("PSMain_PortalTex", "ps_5_0");
 
     ID3D12RootSignature* rs = g_gpu.rootSignature.Get();
 
@@ -165,6 +189,9 @@ void Renderer::Init() {
     // Portal openings: world-space quads drawn translucent (no depth write), the
     // vertex shader places them via flags.xyz + rotation (same path as blocks).
     psoPortal = MakePso(rs, vsBlock.Get(), psPortal.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
+    // Portal opening that displays the paired portal's view (recursive texture).
+    psoPortalTex = MakePso(rs, vsBlock.Get(), psPortalTex.Get(), worldLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     psoSky = MakePso(rs, vsSky.Get(), psSky.Get(), nullptr, 0,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS);
@@ -556,6 +583,102 @@ GpuMesh& Renderer::GetPortalQuadMesh() {
     return portalQuadMesh;
 }
 
+// ---------------------------------------------------------------------------
+// Portal recursive rendering helpers
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Mirror a world POSITION through src -> dst for the portal CAMERA (n component
+// FLIPPED). This places the virtual eye on the FAR side of the destination
+// portal, like a mirror image, so geometry in front of `dst` lands at the
+// correct apparent depth and near blocks are never left behind the camera.
+// (Deliberately different from PortalSystem::TransformPos, which PRESERVES the
+// n sign to actually TELEPORT the player/blocks to the approachable side.)
+float3 PortalTransportPos(const Portal& src, const Portal& dst, const float3& p) {
+    float3 d = p - src.center;
+    float du = Dot(d, src.u), dv = Dot(d, src.v), dn = Dot(d, src.n);
+    return dst.center + dst.u * du + dst.v * dv - dst.n * dn;
+}
+
+// Mirror a world DIRECTION through src -> dst (n component FLIPPED), matching
+// PortalTransportPos so the two form one consistent reflection. This is the
+// handedness-reversing transform that makes the virtual camera look "out of"
+// the destination portal the way the eye looked "into" the source portal.
+float3 PortalTransportDir(const Portal& src, const Portal& dst, const float3& v) {
+    float du = Dot(v, src.u), dv = Dot(v, src.v), dn = Dot(v, src.n);
+    return dst.u * du + dst.v * dv - dst.n * dn;
+}
+
+} // namespace
+
+void Renderer::BuildPortalScene(const SceneState& mainSc, const Portal& src, const Portal& dst,
+                                SceneState& out) const {
+    // Recover the main camera basis (up/forward) by stripping the projection
+    // from viewProj. LookAtLH stores the camera axes as ROWS of the view matrix
+    // (column-major m[col][row], so row0=xaxis, row1=yaxis, row2=zaxis).
+    float aspect = (float)g_gpu.sceneWidth / (float)g_gpu.sceneHeight;
+    mat4 proj = PerspectiveFovLH(70.0f * (float)M_PI / 180.0f, aspect, 0.1f, 2000.0f);
+    mat4 mainView = MatMul(MatInverse(proj), mainSc.viewProj);
+    float3 up  = { mainView.m[0][1], mainView.m[1][1], mainView.m[2][1] };   // row 1 = yaxis
+    float3 fwd = { mainView.m[0][2], mainView.m[1][2], mainView.m[2][2] };   // row 2 = zaxis
+
+    // Parallax virtual camera: transport the player's eye and orientation
+    // through src -> dst so the scene "seen through" the source portal is the
+    // genuine view out of the destination portal.
+    float3 vEye = PortalTransportPos(src, dst, mainSc.camPos);
+    float3 vFwd = Normalize(PortalTransportDir(src, dst, fwd));
+    float3 vUp  = Normalize(PortalTransportDir(src, dst, up));
+
+    out = mainSc;                      // inherit sky / fog / sun / light
+    out.camPos = vEye;
+    // Fog and chunk culling are anchored to the DESTINATION portal, not the
+    // virtual eye (which sits `d` behind the exit portal). Otherwise, when the
+    // player stands far from the source portal the exit portal's surroundings
+    // get pushed past the fog/radius limits and vanish into the fog color.
+    out.fogOrigin = dst.center;
+    mat4 vView = LookAtLH(vEye, vEye + vFwd, vUp);
+
+    // Portal-aligned off-center frustum. Instead of a fixed 70-degree FOV (which
+    // shrinks the far portal's world to a distant speck), shape the frustum so
+    // its near rectangle spans the destination portal's elliptical bounding box
+    // as seen from the virtual eye. This makes the far side fill the opening at
+    // the correct apparent scale, with correct parallax as the player moves.
+    float nearPlane = 0.05f;
+    float left = FLT_MAX, right = -FLT_MAX, bottom = FLT_MAX, top = -FLT_MAX;
+    for (int su = -1; su <= 1; su += 2)
+        for (int sv = -1; sv <= 1; sv += 2) {
+            float3 corner = dst.center + dst.u * (su * dst.rU) + dst.v * (sv * dst.rV);
+            float3 vp = TransformPoint(vView, corner);
+            if (vp.z <= 1e-4f) continue;           // corner at/behind the eye: ignore
+            float s = nearPlane / vp.z;            // project the corner ray to the near plane
+            float sx = vp.x * s, sy = vp.y * s;
+            left = std::min(left, sx);  right = std::max(right, sx);
+            bottom = std::min(bottom, sy); top = std::max(top, sy);
+        }
+    // Fallback if no corner projected in front (degenerate view): plain frustum.
+    if (left >= right || bottom >= top)
+        left = -nearPlane, right = nearPlane, bottom = -nearPlane, top = nearPlane;
+    mat4 vProj = PerspectiveOffCenterLH(left, right, bottom, top, nearPlane, 2000.0f);
+    out.viewProj = MatMul(vProj, vView);
+    out.invViewProj = MatInverse(out.viewProj);
+
+    // Keep-plane: the exit portal (dst) plane in world space. Fragments behind
+    // the exit wall (on the -dst.n side) are clipped away.
+    //   plane: dot(dst.n, p) + d >= 0  (kept side), where d = -dot(dst.n, dst.center)
+    out.clipPlane[0] = 0.0f;
+    out.clipPlane[1] = 0.0f;
+    out.clipPlane[2] = 0.0f;
+    out.clipPlane[3] = 0.0f;
+    if (dst.active) {
+        float d = -(dst.n.x * dst.center.x + dst.n.y * dst.center.y + dst.n.z * dst.center.z);
+        out.clipPlane[0] = dst.n.x;
+        out.clipPlane[1] = dst.n.y;
+        out.clipPlane[2] = dst.n.z;
+        out.clipPlane[3] = d;
+    }
+}
+
 void Renderer::Render(World& world, const SceneState& sc,
                       int hotbarSlot, const uint8_t* hotbar, int hotbarCount,
                       const HeldItemTransform& held, bool gravityGun, bool portalGun,
@@ -568,10 +691,33 @@ void Renderer::Render(World& world, const SceneState& sc,
 }
 
 void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSystem* portals) {
+    // 递归渲染传送门纹理：对于每一扇门，用"穿过它看到另一扇门外"的视差虚拟相机渲染
+    // 一份世界画面，写入该门的 ping-pong 纹理缓冲。多层迭代实现门中门。
+    bool anyPortal = portals && g_gpu.PortalTargetsEnabled() && (portals->Active(PC_Blue) || portals->Active(PC_Orange));
+    int finalReadBuf = (kPortalDepth - 1) % GpuContext::kPortalBuffers;
+    if (anyPortal) {
+        for (int depth = 0; depth < kPortalDepth; depth++) {
+            int writeBuf = depth % GpuContext::kPortalBuffers;
+            int readBuf = (depth - 1);          // -1 for depth 0 -> flat fallback tint
+            for (int c = 0; c < PC_Count; c++) {
+                if (!portals->Active(c)) continue;
+                int dst = (c == PC_Blue) ? PC_Orange : PC_Blue;
+                if (!portals->Active(dst)) continue;   // needs a paired portal to look through
+                SceneState portalSc;
+                BuildPortalScene(sc, portals->Get(c), portals->Get(dst), portalSc);
+                // depth 0 renders the flat-tint fallback; deeper layers sample the
+                // previous layer's texture (readBuf still indexes the ping-pong
+                // buffer of the SAME color, so pass readBuf = depth-1).
+                // (For depth 0 readBuf = -1, meaning "flat tint".)
+                RenderPortalView(world, portalSc, c, writeBuf, readBuf, portals);
+            }
+        }
+    }
+
+    // ---- 主场景：世界 + 门面（采样最终层纹理）----
     auto* cmd = g_gpu.cmdList.Get();
     UINT w = g_gpu.sceneWidth, h = g_gpu.sceneHeight;
 
-    // Offscreen scene target: SRV -> RTV.
     D3D12_RESOURCE_BARRIER b = {};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = g_gpu.sceneTarget.Get();
@@ -579,21 +725,7 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSyste
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
     cmd->ResourceBarrier(1, &b);
 
-    // Fill frame constants.
-    FrameConstants* fc = g_gpu.FrameCb();
-    memset(fc, 0, sizeof(FrameConstants));
-    SetMatColMajor(fc->viewProj, sc.viewProj);
-    SetMatColMajor(fc->invViewProj, sc.invViewProj);
-    fc->cameraPos[0] = sc.camPos.x; fc->cameraPos[1] = sc.camPos.y; fc->cameraPos[2] = sc.camPos.z; fc->cameraPos[3] = 1.0f;
-    fc->sunDir[0] = sc.sunDir.x; fc->sunDir[1] = sc.sunDir.y; fc->sunDir[2] = sc.sunDir.z; fc->sunDir[3] = 1.0f;
-    fc->sunColor[0] = sc.sunColor.x; fc->sunColor[1] = sc.sunColor.y; fc->sunColor[2] = sc.sunColor.z; fc->sunColor[3] = 1.0f;
-    fc->skyZenith[0] = sc.skyZenith.x; fc->skyZenith[1] = sc.skyZenith.y; fc->skyZenith[2] = sc.skyZenith.z; fc->skyZenith[3] = 1.0f;
-    fc->skyHorizon[0] = sc.skyHorizon.x; fc->skyHorizon[1] = sc.skyHorizon.y; fc->skyHorizon[2] = sc.skyHorizon.z; fc->skyHorizon[3] = 1.0f;
-    fc->fogColor[0] = sc.fogColor.x; fc->fogColor[1] = sc.fogColor.y; fc->fogColor[2] = sc.fogColor.z; fc->fogColor[3] = 1.0f;
-    fc->misc[0] = sc.fogStart; fc->misc[1] = sc.fogEnd; fc->misc[2] = sc.time; fc->misc[3] = sc.sunIntensity;
-    fc->ambient[0] = sc.ambient.x; fc->ambient[1] = sc.ambient.y; fc->ambient[2] = sc.ambient.z; fc->ambient[3] = 1.0f;
-    fc->playerLight[0] = sc.playerLightColor.x; fc->playerLight[1] = sc.playerLightColor.y;
-    fc->playerLight[2] = sc.playerLightColor.z; fc->playerLight[3] = sc.playerLightRadius;
+    FillFrameConstants(sc, g_gpu.FrameCb());
 
     cmd->SetGraphicsRootSignature(g_gpu.rootSignature.Get());
     ID3D12DescriptorHeap* heaps[] = { g_gpu.srvHeap.Get() };
@@ -614,6 +746,75 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSyste
     cmd->ClearRenderTargetView(rtvH, clear, 0, nullptr);
     cmd->ClearDepthStencilView(dsvH, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
+    DrawWorldContents(world, sc);
+
+    // 主场景门面：采样对应门的最终层递归纹理（若可用），否则退回纯色。
+    if (portals) {
+        bool haveTex = g_gpu.PortalTargetsEnabled();
+        for (int c = 0; c < PC_Count; c++) {
+            if (!portals->Active(c)) continue;
+            DrawPortalOpening(portals->Get(c), c, haveTex, finalReadBuf);
+        }
+    }
+}
+
+void Renderer::RenderPortalView(World& world, const SceneState& sc, int color,
+                                int writeBuf, int sampleSourceBuf, const PortalSystem* portals) {
+    auto* cmd = g_gpu.cmdList.Get();
+    UINT w = g_gpu.sceneWidth, h = g_gpu.sceneHeight;
+
+    // Portal texture SRV -> RTV (ping-pong: last frame left it as SRV for the
+    // previous layer to sample).
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = g_gpu.portalTarget[color][writeBuf].Get();
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    cmd->ResourceBarrier(1, &b);
+
+    FillFrameConstants(sc, g_gpu.PortalCb(color));
+
+    cmd->SetGraphicsRootSignature(g_gpu.rootSignature.Get());
+    ID3D12DescriptorHeap* heaps[] = { g_gpu.srvHeap.Get() };
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetGraphicsRootConstantBufferView(0, g_gpu.PortalCbGpu(color));
+    cmd->SetGraphicsRootDescriptorTable(2, g_gpu.srvHeap->GetGPUDescriptorHandleForHeapStart());
+    // t1: this portal's previous-layer texture (for the recursive opening drawn
+    // inside). Bound even at depth 0 (unused by the flat-tint pso).
+    if (sampleSourceBuf >= 0)
+        cmd->SetGraphicsRootDescriptorTable(3, g_gpu.PortalSrvGpu(color, sampleSourceBuf));
+
+    D3D12_VIEWPORT vp = { 0, 0, (float)w, (float)h, 0.0f, 1.0f };
+    D3D12_RECT sr = { 0, 0, (LONG)w, (LONG)h };
+    cmd->RSSetViewports(1, &vp);
+    cmd->RSSetScissorRects(1, &sr);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = g_gpu.PortalRtvCpu(color, writeBuf);
+    D3D12_CPU_DESCRIPTOR_HANDLE dsvH = g_gpu.PortalDsvCpu(color, writeBuf);
+    cmd->OMSetRenderTargets(1, &rtvH, FALSE, &dsvH);
+
+    float clear[4] = { sc.fogColor.x, sc.fogColor.y, sc.fogColor.z, 1.0f };
+    cmd->ClearRenderTargetView(rtvH, clear, 0, nullptr);
+    cmd->ClearDepthStencilView(dsvH, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+
+    DrawWorldContents(world, sc);
+
+    // Draw THIS portal's opening inside the view (the paired exit portal was
+    // clipped away as the observation window). It samples the previous layer's
+    // texture (recursion) or a flat tint at depth 0.
+    if (portals && portals->Active(color)) {
+        DrawPortalOpening(portals->Get(color), color, sampleSourceBuf >= 0, sampleSourceBuf);
+    }
+
+    // Portal texture RTV -> SRV for sampling by the next layer / main scene.
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    cmd->ResourceBarrier(1, &b);
+}
+
+void Renderer::DrawWorldContents(World& world, const SceneState& sc) {
+    auto* cmd = g_gpu.cmdList.Get();
+
     // Sky.
     cmd->SetPipelineState(psoSky.Get());
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -623,8 +824,11 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSyste
 
     // World.
     int R = world.renderDistance;
-    int pcx = (int)floorf(sc.camPos.x / CHUNK_X);
-    int pcz = (int)floorf(sc.camPos.z / CHUNK_Z);
+    // Cull chunks around the fog/interest origin (== camera for the main scene,
+    // == destination portal for portal views), so the far portal's world is not
+    // dropped when the player stands far from the near portal.
+    int pcx = (int)floorf(sc.fogOrigin.x / CHUNK_X);
+    int pcz = (int)floorf(sc.fogOrigin.z / CHUNK_Z);
 
     auto drawPass = [&](int pass, ID3D12PipelineState* pso, bool sortFarFirst) {
         cmd->SetPipelineState(pso);
@@ -696,44 +900,48 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSyste
             }
         }
     }
+}
 
-    // Portal openings: flat translucent ellipses tinted blue/orange, positioned
-    // at each portal's own plane (already sitting in front of its wall). Drawn
-    // last (after translucent) so they read clearly.
-    if (portals) {
-        GpuMesh& qm = GetPortalQuadMesh();
-        static const float kPortalTint[PC_Count][4] = {
-            { 0.20f, 0.50f, 1.00f, 0.85f },   // blue
-            { 1.00f, 0.55f, 0.10f, 0.85f },   // orange
-        };
+void Renderer::DrawPortalOpening(const Portal& P, int color, bool sampleTex, int sampleBuf) {
+    auto* cmd = g_gpu.cmdList.Get();
+    static const float kPortalTint[PC_Count][4] = {
+        { 0.20f, 0.50f, 1.00f, 0.85f },   // blue
+        { 1.00f, 0.55f, 0.10f, 0.85f },   // orange
+    };
+
+    GpuMesh& qm = GetPortalQuadMesh();
+    DrawConstants dc = {};
+    dc.tint[0] = kPortalTint[color][0];
+    dc.tint[1] = kPortalTint[color][1];
+    dc.tint[2] = kPortalTint[color][2];
+    dc.tint[3] = kPortalTint[color][3];
+    dc.flags[0] = P.center.x;
+    dc.flags[1] = P.center.y;
+    dc.flags[2] = P.center.z;
+    dc.flags[3] = 0.0f;
+    // Scale + orient the unit disc to the portal's ellipse. The unit quad's local
+    // X axis (its uv.u direction, i.e. the "across the screen" axis) must map to
+    // the portal's SHORT in-plane axis `v` (horizontal), and its local Y axis (the
+    // uv.v direction, the "up the screen" axis) to the LONG axis `u` (vertical),
+    // so the sampled view is upright: texture-u = horizontal, texture-v = vertical.
+    dc.rotCol0[0] = P.v.x * P.rV; dc.rotCol0[1] = P.v.y * P.rV; dc.rotCol0[2] = P.v.z * P.rV; dc.rotCol0[3] = 0.0f;
+    dc.rotCol1[0] = P.u.x * P.rU; dc.rotCol1[1] = P.u.y * P.rU; dc.rotCol1[2] = P.u.z * P.rU; dc.rotCol1[3] = 0.0f;
+    dc.rotCol2[0] = P.n.x; dc.rotCol2[1] = P.n.y; dc.rotCol2[2] = P.n.z; dc.rotCol2[3] = 0.0f;
+    cmd->SetGraphicsRoot32BitConstants(1, 20, &dc, 0);
+
+    if (sampleTex) {
+        cmd->SetPipelineState(psoPortalTex.Get());
+        cmd->SetGraphicsRootDescriptorTable(3, g_gpu.PortalSrvGpu(color, sampleBuf));
+    } else {
         cmd->SetPipelineState(psoPortal.Get());
-        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        cmd->IASetVertexBuffers(0, 1, &qm.vbv);
-        cmd->IASetIndexBuffer(&qm.ibv);
-        for (int c = 0; c < PC_Count; c++) {
-            if (!portals->Active(c)) continue;
-            const Portal& P = portals->Get(c);
-            DrawConstants dc = {};
-            dc.tint[0] = kPortalTint[c][0];
-            dc.tint[1] = kPortalTint[c][1];
-            dc.tint[2] = kPortalTint[c][2];
-            dc.tint[3] = kPortalTint[c][3];
-            dc.flags[0] = P.center.x;
-            dc.flags[1] = P.center.y;
-            dc.flags[2] = P.center.z;
-            dc.flags[3] = 0.0f;
-            // Scale + orient the unit disc to the portal's ellipse:
-            // local X -> u*rU (long axis), local Y -> v*rV (short axis),
-            // local Z (normal) -> n.
-            dc.rotCol0[0] = P.u.x * P.rU; dc.rotCol0[1] = P.u.y * P.rU; dc.rotCol0[2] = P.u.z * P.rU; dc.rotCol0[3] = 0.0f;
-            dc.rotCol1[0] = P.v.x * P.rV; dc.rotCol1[1] = P.v.y * P.rV; dc.rotCol1[2] = P.v.z * P.rV; dc.rotCol1[3] = 0.0f;
-            dc.rotCol2[0] = P.n.x; dc.rotCol2[1] = P.n.y; dc.rotCol2[2] = P.n.z; dc.rotCol2[3] = 0.0f;
-            cmd->SetGraphicsRoot32BitConstants(1, 20, &dc, 0);
-            cmd->DrawIndexedInstanced((UINT)qm.indexCount, 1, 0, 0, 0);
-            stats.worldDrawCalls++;
-            stats.totalDrawCalls++;
-        }
     }
+
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd->IASetVertexBuffers(0, 1, &qm.vbv);
+    cmd->IASetIndexBuffer(&qm.ibv);
+    cmd->DrawIndexedInstanced((UINT)qm.indexCount, 1, 0, 0, 0);
+    stats.worldDrawCalls++;
+    stats.totalDrawCalls++;
 }
 
 void Renderer::BlitScene() {

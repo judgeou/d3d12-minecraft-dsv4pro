@@ -148,10 +148,13 @@ bool GpuContext::Init(HWND hwnd_, UINT w, UINT h, bool transparent) {
     CHECK_HR(device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap)));
 
     D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
-    srvHeapDesc.NumDescriptors = 1;
+    srvHeapDesc.NumDescriptors = 1 + GpuContext::kPortalColors * GpuContext::kPortalBuffers;   // atlas + portal textures
     srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     CHECK_HR(device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)));
+
+    cbvSrvUavDescSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    dsvDescSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
 
     // Create render target views.
     D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -176,6 +179,20 @@ bool GpuContext::Init(HWND hwnd_, UINT w, UINT h, bool transparent) {
         h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         CHECK_HR(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&sceneSrvHeap)));
     }
+
+    // Descriptor heaps for the portal render targets (ping-pong per color).
+    {
+        UINT n = kPortalColors * kPortalBuffers;
+        D3D12_DESCRIPTOR_HEAP_DESC h = {};
+        h.NumDescriptors = n;
+        h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        CHECK_HR(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&portalRtvHeap)));
+        h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+        h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        CHECK_HR(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&portalDsvHeap)));
+    }
+
     CreateSceneTarget();
 
     CHECK_HR(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
@@ -186,16 +203,24 @@ bool GpuContext::Init(HWND hwnd_, UINT w, UINT h, bool transparent) {
     CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0].Get(), nullptr, IID_PPV_ARGS(&cmdList)));
     cmdList->Close();
 
-    // Root signature: frame CBV (b0), draw CBV (b1), atlas SRV (t0), static sampler (s0).
+    // Root signature: frame CBV (b0), draw CBV (b1), atlas SRV (t0), portal
+    // texture SRV (t1), static samplers (s0 nearest atlas, s1 linear portal).
     {
-        D3D12_DESCRIPTOR_RANGE range = {};
-        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        range.NumDescriptors = 1;
-        range.BaseShaderRegister = 0;
-        range.RegisterSpace = 0;
-        range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+        D3D12_DESCRIPTOR_RANGE rangeAtlas = {};
+        rangeAtlas.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        rangeAtlas.NumDescriptors = 1;
+        rangeAtlas.BaseShaderRegister = 0;
+        rangeAtlas.RegisterSpace = 0;
+        rangeAtlas.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-        D3D12_ROOT_PARAMETER params[3] = {};
+        D3D12_DESCRIPTOR_RANGE rangePortal = {};
+        rangePortal.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        rangePortal.NumDescriptors = 1;
+        rangePortal.BaseShaderRegister = 1;   // t1
+        rangePortal.RegisterSpace = 0;
+        rangePortal.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+        D3D12_ROOT_PARAMETER params[4] = {};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params[0].Descriptor.ShaderRegister = 0;
@@ -210,28 +235,50 @@ bool GpuContext::Init(HWND hwnd_, UINT w, UINT h, bool transparent) {
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         params[2].DescriptorTable.NumDescriptorRanges = 1;
-        params[2].DescriptorTable.pDescriptorRanges = &range;
+        params[2].DescriptorTable.pDescriptorRanges = &rangeAtlas;
 
-        D3D12_STATIC_SAMPLER_DESC sampler = {};
-        sampler.Filter = D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR;
-        sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        sampler.MipLODBias = 0;
-        sampler.MaxAnisotropy = 1;
-        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
-        sampler.MinLOD = 0;
-        sampler.MaxLOD = D3D12_FLOAT32_MAX;
-        sampler.ShaderRegister = 0;
-        sampler.RegisterSpace = 0;
-        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[3].DescriptorTable.NumDescriptorRanges = 1;
+        params[3].DescriptorTable.pDescriptorRanges = &rangePortal;
+
+        D3D12_STATIC_SAMPLER_DESC samplerAtlas = {};
+        samplerAtlas.Filter = D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR;
+        samplerAtlas.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        samplerAtlas.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        samplerAtlas.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        samplerAtlas.MipLODBias = 0;
+        samplerAtlas.MaxAnisotropy = 1;
+        samplerAtlas.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        samplerAtlas.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+        samplerAtlas.MinLOD = 0;
+        samplerAtlas.MaxLOD = D3D12_FLOAT32_MAX;
+        samplerAtlas.ShaderRegister = 0;
+        samplerAtlas.RegisterSpace = 0;
+        samplerAtlas.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_STATIC_SAMPLER_DESC samplerPortal = {};
+        samplerPortal.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        samplerPortal.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplerPortal.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplerPortal.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplerPortal.MipLODBias = 0;
+        samplerPortal.MaxAnisotropy = 1;
+        samplerPortal.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        samplerPortal.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+        samplerPortal.MinLOD = 0;
+        samplerPortal.MaxLOD = D3D12_FLOAT32_MAX;
+        samplerPortal.ShaderRegister = 1;
+        samplerPortal.RegisterSpace = 0;
+        samplerPortal.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_STATIC_SAMPLER_DESC samplers[2] = { samplerAtlas, samplerPortal };
 
         D3D12_ROOT_SIGNATURE_DESC rsd = {};
-        rsd.NumParameters = 3;
+        rsd.NumParameters = 4;
         rsd.pParameters = params;
-        rsd.NumStaticSamplers = 1;
-        rsd.pStaticSamplers = &sampler;
+        rsd.NumStaticSamplers = 2;
+        rsd.pStaticSamplers = samplers;
         rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 
         ComPtr<ID3DBlob> sig, err;
@@ -346,6 +393,93 @@ void GpuContext::CreateSceneTarget() {
         CHECK_HR(device->CreateCommittedResource(&DefaultHeap(), D3D12_HEAP_FLAG_NONE, &d,
             D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&sceneDepth)));
         device->CreateDepthStencilView(sceneDepth.Get(), nullptr, sceneDsvHeap->GetCPUDescriptorHandleForHeapStart());
+    }
+
+    CreatePortalTargets();
+}
+
+void GpuContext::CreatePortalTargets() {
+    UINT nw = sceneWidth, nh = sceneHeight;
+    if (nw == 0 || nh == 0) return;
+
+    // If the targets already match the current scene size, nothing to do.
+    if (portalTarget[0][0]) {
+        D3D12_RESOURCE_DESC d = portalTarget[0][0]->GetDesc();
+        if ((UINT)d.Width == nw && d.Height == nh) return;
+        WaitForGpuIdle();
+        for (int c = 0; c < kPortalColors; c++)
+            for (int b = 0; b < kPortalBuffers; b++) {
+                portalTarget[c][b].Reset();
+                portalDepth[c][b].Reset();
+            }
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = portalRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_CPU_DESCRIPTOR_HANDLE dsvH = portalDsvHeap->GetCPUDescriptorHandleForHeapStart();
+    // Portal SRVs go into the shared shader-visible srvHeap right after the atlas
+    // (slot 0), so both t0 and t1 come from a single SetDescriptorHeaps call.
+    D3D12_CPU_DESCRIPTOR_HANDLE srvH = srvHeap->GetCPUDescriptorHandleForHeapStart();
+    srvH.ptr += cbvSrvUavDescSize;   // skip the atlas (slot 0)
+
+    for (int c = 0; c < kPortalColors; c++) {
+        for (int b = 0; b < kPortalBuffers; b++) {
+            // Color target: RGBA8 (RTV + SRV), created in SRV state so the first
+            // per-frame SRV -> RTV barrier is legal.
+            {
+                D3D12_RESOURCE_DESC d = {};
+                d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                d.Alignment = 0;
+                d.Width = nw;
+                d.Height = nh;
+                d.DepthOrArraySize = 1;
+                d.MipLevels = 1;
+                d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                d.SampleDesc.Count = 1;
+                d.SampleDesc.Quality = 0;
+                d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                CHECK_HR(device->CreateCommittedResource(&DefaultHeap(), D3D12_HEAP_FLAG_NONE, &d,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&portalTarget[c][b])));
+                device->CreateRenderTargetView(portalTarget[c][b].Get(), nullptr, rtvH);
+
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+                srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srv.Texture2D.MostDetailedMip = 0;
+                srv.Texture2D.MipLevels = 1;
+                srv.Texture2D.PlaneSlice = 0;
+                srv.Texture2D.ResourceMinLODClamp = 0;
+                device->CreateShaderResourceView(portalTarget[c][b].Get(), &srv, srvH);
+            }
+
+            // Depth target: D32.
+            {
+                D3D12_RESOURCE_DESC d = {};
+                d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                d.Alignment = 0;
+                d.Width = nw;
+                d.Height = nh;
+                d.DepthOrArraySize = 1;
+                d.MipLevels = 1;
+                d.Format = DXGI_FORMAT_D32_FLOAT;
+                d.SampleDesc.Count = 1;
+                d.SampleDesc.Quality = 0;
+                d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+                D3D12_CLEAR_VALUE cv = {};
+                cv.Format = DXGI_FORMAT_D32_FLOAT;
+                cv.DepthStencil.Depth = 1.0f;
+                cv.DepthStencil.Stencil = 0;
+                CHECK_HR(device->CreateCommittedResource(&DefaultHeap(), D3D12_HEAP_FLAG_NONE, &d,
+                    D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv, IID_PPV_ARGS(&portalDepth[c][b])));
+                device->CreateDepthStencilView(portalDepth[c][b].Get(), nullptr, dsvH);
+            }
+
+            rtvH.ptr += rtvDescSize;
+            dsvH.ptr += dsvDescSize;
+            srvH.ptr += cbvSrvUavDescSize;
+        }
     }
 }
 

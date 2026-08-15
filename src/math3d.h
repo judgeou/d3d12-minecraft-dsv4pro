@@ -84,6 +84,30 @@ inline mat4 PerspectiveFovLH(float fovYRadians, float aspect, float zn, float zf
     return r;
 }
 
+// Left-handed off-center (asymmetric) perspective projection. The frustum's
+// near rectangle is [left,right] x [bottom,top] at depth zn.
+inline mat4 PerspectiveOffCenterLH(float left, float right, float bottom, float top, float zn, float zf) {
+    mat4 r;
+    r.m[0][0] = 2.0f * zn / (right - left);
+    r.m[1][1] = 2.0f * zn / (top - bottom);
+    r.m[2][0] = (left + right) / (left - right);
+    r.m[2][1] = (top + bottom) / (bottom - top);
+    r.m[2][2] = zf / (zf - zn);
+    r.m[2][3] = 1.0f;
+    r.m[3][2] = -zn * zf / (zf - zn);
+    r.m[3][3] = 0.0f;
+    return r;
+}
+
+// Transform a world-space point by a column-major mat4 (returns the xyz of the
+// w=1 result, i.e. an affine transform).
+inline float3 TransformPoint(const mat4& m, const float3& p) {
+    float x = m.m[0][0] * p.x + m.m[1][0] * p.y + m.m[2][0] * p.z + m.m[3][0];
+    float y = m.m[0][1] * p.x + m.m[1][1] * p.y + m.m[2][1] * p.z + m.m[3][1];
+    float z = m.m[0][2] * p.x + m.m[1][2] * p.y + m.m[2][2] * p.z + m.m[3][2];
+    return { x, y, z };
+}
+
 // Left-handed orthographic projection (for UI).
 inline mat4 OrthoLH(float left, float right, float bottom, float top, float zn, float zf) {
     mat4 r;

@@ -35,6 +35,18 @@ public:
     uint32_t indexOffset[PASS_COUNT] = { 0, 0, 0 };
     uint32_t indexCount[PASS_COUNT] = { 0, 0, 0 };
 
+    // CPU copy of the built mesh, kept so region meshes can be assembled and
+    // uploaded without re-running the mesher. cpuIndices is the concatenation
+    // [opaque][cutout][translucent], matching indexOffset/indexCount.
+    std::vector<WorldVertex> cpuVerts;
+    std::vector<uint32_t> cpuIndices;
+
+    // World-space AABB of the built mesh vertices (for CPU frustum culling).
+    // Valid only when the mesh has at least one vertex; renderer skips chunks
+    // with indexCount[pass] == 0 before consulting these bounds.
+    float meshMinX = 0, meshMinY = 0, meshMinZ = 0;
+    float meshMaxX = 0, meshMaxY = 0, meshMaxZ = 0;
+
     Chunk(int cx_, int cz_) : cx(cx_), cz(cz_) {
         blocks.assign((size_t)CHUNK_X * CHUNK_H * CHUNK_Z, B_Air);
     }

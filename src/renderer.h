@@ -46,12 +46,22 @@ struct RenderStats {
 
 class Renderer {
 public:
-    struct UIVertex { float x, y, u, v; };
+    struct UIVertex { float x, y, u, v; float r, g, b, a; };
+
+    // Per-instance data for instanced dynamic (falling) blocks. Bound to vertex
+    // buffer slot 1 (per-instance data) and consumed by VSMain_BlockInst.
+    struct DrawInstanceData {
+        float flags[4];     // xyz = body position
+        float rotCol0[4];   // body 3x3 rotation matrix columns
+        float rotCol1[4];
+        float rotCol2[4];
+    };
 
     RenderStats stats;
 
     ComPtr<ID3D12PipelineState> psoOpaque, psoCutout, psoTranslucent, psoSky, psoUI, psoBlit;
     ComPtr<ID3D12PipelineState> psoBlockOpaque, psoBlockTranslucent;
+    ComPtr<ID3D12PipelineState> psoBlockOpaqueInst, psoBlockTranslucentInst;
     ComPtr<ID3D12PipelineState> psoHeldOpaque, psoHeldCutout, psoHeldTranslucent;
     ComPtr<ID3D12PipelineState> psoPortal;
     ComPtr<ID3D12PipelineState> psoPortalTex;
@@ -61,6 +71,10 @@ public:
     UIVertex* uiData[GpuContext::kMaxFrameCount] = {};
     UINT uiCapacity = 0;
 
+    ComPtr<ID3D12Resource> dynInstVB[GpuContext::kMaxFrameCount];
+    DrawInstanceData* dynInstData[GpuContext::kMaxFrameCount] = {};
+    UINT dynInstCapacity = 0;
+
     void Init();
     void Render(World& world, const SceneState& sc, int hotbarSlot, const uint8_t* hotbar, int hotbarCount,
                 const HeldItemTransform& held, bool gravityGun, bool portalGun, const PortalSystem* portals);
@@ -68,7 +82,8 @@ public:
 private:
     ComPtr<ID3DBlob> Compile(const char* entry, const char* target);
     void CreateUiBuffers();
-    void RenderScene(World& world, const SceneState& sc, const PortalSystem* portals);
+    void CreateInstanceBuffers();
+    void RenderScene(World& world, const SceneState& sc, const PortalSystem* portals, bool mainToBackBuffer);
     void BlitScene();
     void DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId, bool gravityGun, bool portalGun);
     void DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount);

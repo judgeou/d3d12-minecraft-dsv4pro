@@ -90,6 +90,32 @@ PSIn VSMain_Block(VSIn i) {
     return o;
 }
 
+// Instanced variant for dynamic (falling) blocks. Each instance's body
+// transform arrives from a per-instance vertex buffer (slot 1), so blocks that
+// share a mesh (same block type) are submitted as ONE DrawIndexedInstanced.
+struct VSInBlockInst {
+    float3 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+    float  bright : COLOR0;
+    float4 instFlags : TEXCOORD1;
+    float4 instRot0  : TEXCOORD2;
+    float4 instRot1  : TEXCOORD3;
+    float4 instRot2  : TEXCOORD4;
+};
+
+PSIn VSMain_BlockInst(VSInBlockInst i) {
+    PSIn o;
+    float3 worldPos = i.instFlags.xyz
+        + i.instRot0.xyz * i.pos.x
+        + i.instRot1.xyz * i.pos.y
+        + i.instRot2.xyz * i.pos.z;
+    o.pos = mul(viewProj, float4(worldPos, 1.0));
+    o.uv = i.uv;
+    o.bright = i.bright;
+    o.worldPos = worldPos;
+    return o;
+}
+
 float4 PSMain_World(PSIn i) : SV_TARGET {
     if (!ClipWorldPosition(i.worldPos)) discard;
     float4 c = tex.Sample(samp, i.uv);
@@ -214,25 +240,25 @@ float4 PSMain_Sky(SkyOut i) : SV_TARGET {
 struct UIIn {
     float2 pos : POSITION;
     float2 uv  : TEXCOORD;
+    float4 color : COLOR;
 };
 struct UIOut {
     float4 pos : SV_POSITION;
     float2 uv  : TEXCOORD;
+    float4 color : COLOR;
 };
 
 UIOut VSMain_UI(UIIn i) {
     UIOut o;
     o.pos = mul(viewProj, float4(i.pos, 0.0, 1.0));
     o.uv = i.uv;
+    o.color = i.color;
     return o;
 }
 
 float4 PSMain_UI(UIOut i) : SV_TARGET {
-    if (flags.x > 0.5) {
-        float4 c = tex.Sample(samp, i.uv);
-        return float4(c.rgb * tint.rgb, c.a * tint.a);
-    }
-    return tint;
+    float4 c = tex.Sample(samp, i.uv);
+    return float4(c.rgb * i.color.rgb * tint.rgb, c.a * i.color.a * tint.a);
 }
 
 // ---------------- Fullscreen blit (render resolution -> window) ----------------

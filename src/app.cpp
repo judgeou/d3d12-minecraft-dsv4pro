@@ -663,6 +663,7 @@ void App::RunPortalShot() {
             c.dirty = false;
         }
     }
+    world.BuildDirtyRegions();
 
     // Blue portal on wall A's west (-X) face, orange on wall B's east (+X) face.
     float3 nBlue = { -1.0f, 0.0f, 0.0f };

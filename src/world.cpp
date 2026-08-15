@@ -419,8 +419,105 @@ void World::BuildChunkMesh(Chunk& c) {
     if (!allIdx.empty()) {
         g_gpu.UploadMesh(verts.data(), (UINT)sizeof(WorldVertex), (UINT)verts.size(),
                          allIdx.data(), (UINT)allIdx.size(), c.mesh);
+        // Cache the actual world-space AABB for renderer-side frustum culling
+        // (much tighter than the full 16x128x16 chunk volume for most terrain).
+        float mnx = 1e30f, mny = 1e30f, mnz = 1e30f;
+        float mxx = -1e30f, mxy = -1e30f, mxz = -1e30f;
+        for (const auto& v : verts) {
+            if (v.x < mnx) mnx = v.x;
+            if (v.y < mny) mny = v.y;
+            if (v.z < mnz) mnz = v.z;
+            if (v.x > mxx) mxx = v.x;
+            if (v.y > mxy) mxy = v.y;
+            if (v.z > mxz) mxz = v.z;
+        }
+        c.meshMinX = mnx; c.meshMinY = mny; c.meshMinZ = mnz;
+        c.meshMaxX = mxx; c.meshMaxY = mxy; c.meshMaxZ = mxz;
     }
     c.hasMesh = true;
+    c.cpuVerts = std::move(verts);
+    c.cpuIndices = std::move(allIdx);
+
+    // Mark the region containing this chunk dirty; BuildDirtyRegions() rebuilds
+    // merged meshes in batch after the per-chunk build loop, so a region with
+    // several chunks updated in the same frame is assembled only once.
+    int gx = (int)floorf((float)c.cx / kChunkGroupSize);
+    int gz = (int)floorf((float)c.cz / kChunkGroupSize);
+    GetOrCreateRegion(gx, gz)->dirty = true;
+}
+
+ChunkRegion* World::GetOrCreateRegion(int gx, int gz) {
+    uint64_t key = Key(gx, gz);
+    auto it = regions.find(key);
+    if (it != regions.end()) return it->second.get();
+    auto r = std::make_unique<ChunkRegion>();
+    r->gx = gx;
+    r->gz = gz;
+    ChunkRegion* p = r.get();
+    regions[key] = std::move(r);
+    return p;
+}
+
+void World::BuildRegionMesh(int gx, int gz) {
+    ChunkRegion& r = *GetOrCreateRegion(gx, gz);
+
+    std::vector<WorldVertex> verts;
+    std::vector<uint32_t> idx[PASS_COUNT];
+    verts.reserve(16384);
+
+    float mnx = 1e30f, mny = 1e30f, mnz = 1e30f;
+    float mxx = -1e30f, mxy = -1e30f, mxz = -1e30f;
+    bool any = false;
+
+    for (int dz = 0; dz < kChunkGroupSize; dz++) {
+        for (int dx = 0; dx < kChunkGroupSize; dx++) {
+            Chunk* c = GetChunk(gx * kChunkGroupSize + dx, gz * kChunkGroupSize + dz);
+            if (!c || !c->hasMesh || c->cpuVerts.empty()) continue;
+            any = true;
+            uint32_t base = (uint32_t)verts.size();
+            verts.insert(verts.end(), c->cpuVerts.begin(), c->cpuVerts.end());
+            for (int p = 0; p < PASS_COUNT; p++) {
+                for (uint32_t i = c->indexOffset[p]; i < c->indexOffset[p] + c->indexCount[p]; i++) {
+                    idx[p].push_back(c->cpuIndices[i] + base);
+                }
+            }
+            if (c->meshMinX < mnx) mnx = c->meshMinX;
+            if (c->meshMinY < mny) mny = c->meshMinY;
+            if (c->meshMinZ < mnz) mnz = c->meshMinZ;
+            if (c->meshMaxX > mxx) mxx = c->meshMaxX;
+            if (c->meshMaxY > mxy) mxy = c->meshMaxY;
+            if (c->meshMaxZ > mxz) mxz = c->meshMaxZ;
+        }
+    }
+
+    if (!any) {
+        r.hasMesh = false;
+        r.dirty = false;
+        return;
+    }
+
+    std::vector<uint32_t> allIdx;
+    allIdx.reserve(idx[0].size() + idx[1].size() + idx[2].size());
+    for (int p = 0; p < PASS_COUNT; p++) {
+        r.indexOffset[p] = (uint32_t)allIdx.size();
+        r.indexCount[p] = (uint32_t)idx[p].size();
+        allIdx.insert(allIdx.end(), idx[p].begin(), idx[p].end());
+    }
+
+    g_gpu.UploadMesh(verts.data(), (UINT)sizeof(WorldVertex), (UINT)verts.size(),
+                     allIdx.data(), (UINT)allIdx.size(), r.mesh);
+    r.minX = mnx; r.minY = mny; r.minZ = mnz;
+    r.maxX = mxx; r.maxY = mxy; r.maxZ = mxz;
+    r.hasMesh = true;
+    r.dirty = false;
+}
+
+void World::BuildDirtyRegions() {
+    for (auto& kv : regions) {
+        ChunkRegion& r = *kv.second;
+        if (r.dirty)
+            BuildRegionMesh(r.gx, r.gz);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +544,7 @@ void World::BuildInitial(int pcx, int pcz) {
                 c->dirty = false;
             }
         }
+    BuildDirtyRegions();
 }
 
 void World::Update(int pcx, int pcz) {
@@ -481,6 +579,7 @@ void World::Update(int pcx, int pcz) {
                 }
             }
     }
+    BuildDirtyRegions();
 }
 
 // ---------------------------------------------------------------------------

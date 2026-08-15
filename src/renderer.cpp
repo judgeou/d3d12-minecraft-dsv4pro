@@ -140,6 +140,7 @@ void Renderer::Init() {
 
     ComPtr<ID3DBlob> vsWorld = CompileShader("VSMain_World", "vs_5_0");
     ComPtr<ID3DBlob> vsBlock = CompileShader("VSMain_Block", "vs_5_0");
+    ComPtr<ID3DBlob> vsBlockInst = CompileShader("VSMain_BlockInst", "vs_5_0");
     ComPtr<ID3DBlob> psWorld = CompileShader("PSMain_World", "ps_5_0");
     ComPtr<ID3DBlob> psCutout = CompileShader("PSMain_Cutout", "ps_5_0");
     ComPtr<ID3DBlob> psWater = CompileShader("PSMain_Water", "ps_5_0");
@@ -164,6 +165,17 @@ void Renderer::Init() {
     D3D12_INPUT_ELEMENT_DESC uiLayout[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    };
+    // Slot 1 carries one DrawInstanceData per dynamic block instance.
+    D3D12_INPUT_ELEMENT_DESC blockInstLayout[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "COLOR", 0, DXGI_FORMAT_R32_FLOAT, 0, 20, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+        { "TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 16, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+        { "TEXCOORD", 3, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 32, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+        { "TEXCOORD", 4, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 48, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
     };
 
     psoOpaque = MakePso(rs, vsWorld.Get(), psWorld.Get(), worldLayout, 3,
@@ -177,6 +189,11 @@ void Renderer::Init() {
     psoBlockOpaque = MakePso(rs, vsBlock.Get(), psWorld.Get(), worldLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
     psoBlockTranslucent = MakePso(rs, vsBlock.Get(), psWater.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
+    // Instanced dynamic-block PSOs: one draw call per block type per pass.
+    psoBlockOpaqueInst = MakePso(rs, vsBlockInst.Get(), psWorld.Get(), blockInstLayout, 7,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), true, D3D12_COMPARISON_FUNC_LESS);
+    psoBlockTranslucentInst = MakePso(rs, vsBlockInst.Get(), psWater.Get(), blockInstLayout, 7,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     // Held-item preview: same layout, but the vertex shader bakes the model
     // matrix into viewProj (view = identity) for the corner-viewport pass.
@@ -195,7 +212,7 @@ void Renderer::Init() {
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     psoSky = MakePso(rs, vsSky.Get(), psSky.Get(), nullptr, 0,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS);
-    psoUI = MakePso(rs, vsUI.Get(), psUI.Get(), uiLayout, 2,
+    psoUI = MakePso(rs, vsUI.Get(), psUI.Get(), uiLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS, false);
 
     // Fullscreen blit: samples the offscreen scene target (t0) with a linear
@@ -255,6 +272,7 @@ void Renderer::Init() {
     }
 
     CreateUiBuffers();
+    CreateInstanceBuffers();
 }
 
 void Renderer::CreateUiBuffers() {
@@ -273,6 +291,25 @@ void Renderer::CreateUiBuffers() {
         CHECK_HR(g_gpu.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uiVB[i])));
         CHECK_HR(uiVB[i]->Map(0, nullptr, (void**)&uiData[i]));
+    }
+}
+
+void Renderer::CreateInstanceBuffers() {
+    dynInstCapacity = 4096;
+    UINT64 size = (UINT64)dynInstCapacity * sizeof(DrawInstanceData);
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+    hp.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    hp.CreationNodeMask = 1; hp.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = size; rd.Height = 1; rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1; rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    for (int i = 0; i < g_gpu.frameCount; i++) {
+        CHECK_HR(g_gpu.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dynInstVB[i])));
+        CHECK_HR(dynInstVB[i]->Map(0, nullptr, (void**)&dynInstData[i]));
     }
 }
 
@@ -298,6 +335,60 @@ const float3 kCubeCorners[6][4] = {
 // Per-face directional shading, matching the world mesher (top 1.0, bottom 0.5,
 // east/west 0.8, north/south 0.6).
 const float kFaceShade[6] = { 1.0f, 0.5f, 0.8f, 0.8f, 0.6f, 0.6f };
+} // namespace
+
+namespace {
+
+struct FrustumPlane {
+    float x, y, z, w;
+};
+
+// Extract the six view-frustum planes from a left-handed D3D12 clip-space
+// matrix (m is column-major, and HLSL `mul(matrix, vector)` applies M*v).
+// The planes point inward; a point p is inside when dot(n, p) + w >= 0.
+void ExtractFrustumPlanes(const mat4& m, FrustumPlane p[6]) {
+    float rows[4][4];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++)
+            rows[r][c] = m.m[c][r];
+    auto set = [&](int i, float x, float y, float z, float w) {
+        float len = sqrtf(x * x + y * y + z * z);
+        if (len > 1e-8f) { x /= len; y /= len; z /= len; w /= len; }
+        p[i] = { x, y, z, w };
+    };
+    // D3D clip space: -w <= x <= w, -w <= y <= w, 0 <= z <= w.
+    set(0, rows[0][0] + rows[3][0], rows[0][1] + rows[3][1], rows[0][2] + rows[3][2], rows[0][3] + rows[3][3]); // left
+    set(1, rows[3][0] - rows[0][0], rows[3][1] - rows[0][1], rows[3][2] - rows[0][2], rows[3][3] - rows[0][3]); // right
+    set(2, rows[1][0] + rows[3][0], rows[1][1] + rows[3][1], rows[1][2] + rows[3][2], rows[1][3] + rows[3][3]); // bottom
+    set(3, rows[3][0] - rows[1][0], rows[3][1] - rows[1][1], rows[3][2] - rows[1][2], rows[3][3] - rows[1][3]); // top
+    set(4, rows[2][0], rows[2][1], rows[2][2], rows[2][3]);                                                     // near
+    set(5, rows[3][0] - rows[2][0], rows[3][1] - rows[2][1], rows[3][2] - rows[2][2], rows[3][3] - rows[2][3]); // far
+}
+
+bool FrustumCullsBox(const FrustumPlane p[6], const float3& mn, const float3& mx) {
+    for (int i = 0; i < 6; i++) {
+        // The box corner farthest along the plane normal; if even that corner
+        // is behind the plane, the whole box is outside.
+        float3 q = {
+            p[i].x > 0.0f ? mx.x : mn.x,
+            p[i].y > 0.0f ? mx.y : mn.y,
+            p[i].z > 0.0f ? mx.z : mn.z,
+        };
+        if (p[i].x * q.x + p[i].y * q.y + p[i].z * q.z + p[i].w < 0.0f)
+            return true;
+    }
+    return false;
+}
+
+bool FrustumCullsSphere(const FrustumPlane p[6], const float3& center, float radius) {
+    for (int i = 0; i < 6; i++) {
+        float d = p[i].x * center.x + p[i].y * center.y + p[i].z * center.z + p[i].w;
+        if (d < -radius)
+            return true;
+    }
+    return false;
+}
+
 } // namespace
 
 GpuMesh& Renderer::GetBlockMesh(uint8_t blockId) {
@@ -684,23 +775,46 @@ void Renderer::Render(World& world, const SceneState& sc,
                       const HeldItemTransform& held, bool gravityGun, bool portalGun,
                       const PortalSystem* portals) {
     stats = RenderStats{};
-    RenderScene(world, sc, portals);   // 3D scene -> offscreen target (render resolution)
-    BlitScene();                   // offscreen target -> back buffer (window resolution)
+    // At 100% render scale the scene target has the same size as the window, so
+    // render the main scene straight into the back buffer and skip the fullscreen
+    // blit draw call entirely.
+    bool native = (g_gpu.sceneWidth == g_gpu.width && g_gpu.sceneHeight == g_gpu.height);
+    RenderScene(world, sc, portals, native);
+    if (!native) BlitScene();   // offscreen target -> back buffer (render scale != 1)
     DrawHeldItem(sc, held, hotbar[hotbarSlot], gravityGun, portalGun);   // held item / guns -> back buffer
     DrawUI(hotbarSlot, hotbar, hotbarCount);   // HUD -> back buffer (native resolution)
 }
 
-void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSystem* portals) {
+void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSystem* portals, bool mainToBackBuffer) {
     // 递归渲染传送门纹理：对于每一扇门，用"穿过它看到另一扇门外"的视差虚拟相机渲染
     // 一份世界画面，写入该门的 ping-pong 纹理缓冲。多层迭代实现门中门。
-    bool anyPortal = portals && g_gpu.PortalTargetsEnabled() && (portals->Active(PC_Blue) || portals->Active(PC_Orange));
+    bool haveTargets = portals && g_gpu.PortalTargetsEnabled();
     int finalReadBuf = (kPortalDepth - 1) % GpuContext::kPortalBuffers;
-    if (anyPortal) {
+
+    // Per-portal main-camera visibility. Each portal's recursive texture is only
+    // sampled by the MAIN scene (the recursive pass samples its OWN previous
+    // layer, never the other portal's texture), so portals whose opening is not
+    // visible in the main camera can skip their recursive renders entirely. The
+    // opening is drawn with a flat tint when no paired portal/render target is
+    // available, and skipped completely when outside the main frustum.
+    bool portalVisible[PC_Count] = { false, false };
+    if (portals) {
+        FrustumPlane mainFrustum[6];
+        ExtractFrustumPlanes(sc.viewProj, mainFrustum);
+        for (int c = 0; c < PC_Count; c++) {
+            if (!portals->Active(c)) continue;
+            const Portal& P = portals->Get(c);
+            float radius = std::max(P.rU, P.rV);
+            portalVisible[c] = !FrustumCullsSphere(mainFrustum, P.center, radius);
+        }
+    }
+
+    if (haveTargets) {
         for (int depth = 0; depth < kPortalDepth; depth++) {
             int writeBuf = depth % GpuContext::kPortalBuffers;
             int readBuf = (depth - 1);          // -1 for depth 0 -> flat fallback tint
             for (int c = 0; c < PC_Count; c++) {
-                if (!portals->Active(c)) continue;
+                if (!portals->Active(c) || !portalVisible[c]) continue;
                 int dst = (c == PC_Blue) ? PC_Orange : PC_Blue;
                 if (!portals->Active(dst)) continue;   // needs a paired portal to look through
                 SceneState portalSc;
@@ -716,14 +830,29 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSyste
 
     // ---- 主场景：世界 + 门面（采样最终层纹理）----
     auto* cmd = g_gpu.cmdList.Get();
-    UINT w = g_gpu.sceneWidth, h = g_gpu.sceneHeight;
+    UINT w = mainToBackBuffer ? g_gpu.width : g_gpu.sceneWidth;
+    UINT h = mainToBackBuffer ? g_gpu.height : g_gpu.sceneHeight;
 
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvH, dsvH;
     D3D12_RESOURCE_BARRIER b = {};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = g_gpu.sceneTarget.Get();
-    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    cmd->ResourceBarrier(1, &b);
+    if (mainToBackBuffer) {
+        int fi = g_gpu.frameIndex;
+        b.Transition.pResource = g_gpu.rtv[fi].Get();
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        cmd->ResourceBarrier(1, &b);
+        rtvH = g_gpu.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        rtvH.ptr += (SIZE_T)fi * g_gpu.rtvDescSize;
+        dsvH = g_gpu.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    } else {
+        b.Transition.pResource = g_gpu.sceneTarget.Get();
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        cmd->ResourceBarrier(1, &b);
+        rtvH = g_gpu.SceneRtvCpu();
+        dsvH = g_gpu.SceneDsvCpu();
+    }
 
     FillFrameConstants(sc, g_gpu.FrameCb());
 
@@ -738,8 +867,6 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSyste
     cmd->RSSetViewports(1, &vp);
     cmd->RSSetScissorRects(1, &sr);
 
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvH = g_gpu.SceneRtvCpu();
-    D3D12_CPU_DESCRIPTOR_HANDLE dsvH = g_gpu.SceneDsvCpu();
     cmd->OMSetRenderTargets(1, &rtvH, FALSE, &dsvH);
 
     float clear[4] = { sc.fogColor.x, sc.fogColor.y, sc.fogColor.z, 1.0f };
@@ -750,10 +877,11 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSyste
 
     // 主场景门面：采样对应门的最终层递归纹理（若可用），否则退回纯色。
     if (portals) {
-        bool haveTex = g_gpu.PortalTargetsEnabled();
         for (int c = 0; c < PC_Count; c++) {
-            if (!portals->Active(c)) continue;
-            DrawPortalOpening(portals->Get(c), c, haveTex, finalReadBuf);
+            if (!portals->Active(c) || !portalVisible[c]) continue;
+            int dst = (c == PC_Blue) ? PC_Orange : PC_Blue;
+            bool sampleTex = haveTargets && portals->Active(dst);
+            DrawPortalOpening(portals->Get(c), c, sampleTex, finalReadBuf);
         }
     }
 }
@@ -801,9 +929,16 @@ void Renderer::RenderPortalView(World& world, const SceneState& sc, int color,
 
     // Draw THIS portal's opening inside the view (the paired exit portal was
     // clipped away as the observation window). It samples the previous layer's
-    // texture (recursion) or a flat tint at depth 0.
+    // texture (recursion) or a flat tint at depth 0. Cull it against this
+    // portal-view frustum too: if the opening is not visible from the virtual
+    // camera, the recursive pass saves one draw call.
     if (portals && portals->Active(color)) {
-        DrawPortalOpening(portals->Get(color), color, sampleSourceBuf >= 0, sampleSourceBuf);
+        FrustumPlane pf[6];
+        ExtractFrustumPlanes(sc.viewProj, pf);
+        const Portal& P = portals->Get(color);
+        float radius = std::max(P.rU, P.rV);
+        if (!FrustumCullsSphere(pf, P.center, radius))
+            DrawPortalOpening(portals->Get(color), color, sampleSourceBuf >= 0, sampleSourceBuf);
     }
 
     // Portal texture RTV -> SRV for sampling by the next layer / main scene.
@@ -830,72 +965,142 @@ void Renderer::DrawWorldContents(World& world, const SceneState& sc) {
     int pcx = (int)floorf(sc.fogOrigin.x / CHUNK_X);
     int pcz = (int)floorf(sc.fogOrigin.z / CHUNK_Z);
 
+    // Frustum cull chunks: a chunk AABB outside the view frustum contributes no
+    // draw calls at all, which can nearly halve the per-pass chunk draw count
+    // when the camera looks along the horizon, and helps portal views even more
+    // (their off-center frusta span only the opening).
+    FrustumPlane frustum[6];
+    ExtractFrustumPlanes(sc.viewProj, frustum);
+
     auto drawPass = [&](int pass, ID3D12PipelineState* pso, bool sortFarFirst) {
         cmd->SetPipelineState(pso);
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        std::vector<std::pair<float, Chunk*>> list;
-        for (auto& kv : world.chunks) {
-            Chunk& c = *kv.second;
-            if (!c.hasMesh || c.indexCount[pass] == 0) continue;
-            if (abs(c.cx - pcx) > R || abs(c.cz - pcz) > R) continue;
-            float dx = (c.cx * CHUNK_X + 8) - sc.camPos.x;
-            float dz = (c.cz * CHUNK_Z + 8) - sc.camPos.z;
-            list.push_back({ dx * dx + dz * dz, &c });
+        std::vector<std::pair<float, ChunkRegion*>> list;
+        for (auto& kv : world.regions) {
+            ChunkRegion& r = *kv.second;
+            if (!r.hasMesh) continue;
+            UINT count = (pass == PASS_OPAQUE)
+                ? r.indexCount[PASS_OPAQUE] + r.indexCount[PASS_CUTOUT]
+                : r.indexCount[pass];
+            if (count == 0) continue;
+            int minCx = r.gx * world.kChunkGroupSize;
+            int maxCx = minCx + world.kChunkGroupSize - 1;
+            int minCz = r.gz * world.kChunkGroupSize;
+            int maxCz = minCz + world.kChunkGroupSize - 1;
+            if (maxCx < pcx - R || minCx > pcx + R || maxCz < pcz - R || minCz > pcz + R) continue;
+            float3 mn = { r.minX, r.minY, r.minZ };
+            float3 mx = { r.maxX, r.maxY, r.maxZ };
+            if (FrustumCullsBox(frustum, mn, mx)) continue;
+            // Portal views also keep a world-space clip plane (the exit portal
+            // plane). Regions entirely on the clipped side can never produce
+            // visible fragments, so skip them here instead of relying on the
+            // pixel shader to discard them.
+            if (sc.clipPlane[0] != 0.0f || sc.clipPlane[1] != 0.0f || sc.clipPlane[2] != 0.0f) {
+                float nx = sc.clipPlane[0], ny = sc.clipPlane[1], nz = sc.clipPlane[2];
+                float qx = nx > 0.0f ? mx.x : mn.x;
+                float qy = ny > 0.0f ? mx.y : mn.y;
+                float qz = nz > 0.0f ? mx.z : mn.z;
+                if (nx * qx + ny * qy + nz * qz + sc.clipPlane[3] < 0.0f)
+                    continue;
+            }
+            float dx = (r.minX + r.maxX) * 0.5f - sc.camPos.x;
+            float dz = (r.minZ + r.maxZ) * 0.5f - sc.camPos.z;
+            list.push_back({ dx * dx + dz * dz, &r });
         }
         if (sortFarFirst) std::sort(list.begin(), list.end(), [](auto& a, auto& b) { return a.first > b.first; });
         for (auto& item : list) {
-            Chunk& c = *item.second;
-            cmd->IASetVertexBuffers(0, 1, &c.mesh.vbv);
-            cmd->IASetIndexBuffer(&c.mesh.ibv);
-            cmd->DrawIndexedInstanced(c.indexCount[pass], 1, c.indexOffset[pass], 0, 0);
+            ChunkRegion& r = *item.second;
+            UINT start = (pass == PASS_OPAQUE) ? r.indexOffset[PASS_OPAQUE] : r.indexOffset[pass];
+            UINT count = (pass == PASS_OPAQUE)
+                ? r.indexCount[PASS_OPAQUE] + r.indexCount[PASS_CUTOUT]
+                : r.indexCount[pass];
+            cmd->IASetVertexBuffers(0, 1, &r.mesh.vbv);
+            cmd->IASetIndexBuffer(&r.mesh.ibv);
+            cmd->DrawIndexedInstanced(count, 1, start, 0, 0);
             stats.worldDrawCalls++;
             stats.totalDrawCalls++;
         }
     };
 
-    drawPass(PASS_OPAQUE, psoOpaque.Get(), false);
-    drawPass(PASS_CUTOUT, psoCutout.Get(), false);
+    // Opaque and cutout geometry share the same blend/depth state and the
+    // cutout pixel shader is a superset of the opaque one (it only discards
+    // texels with alpha < 0.5; opaque tiles are alpha=1). Their index ranges
+    // are contiguous in each chunk mesh, so submit them as ONE draw call.
+    drawPass(PASS_OPAQUE, psoCutout.Get(), false);
     drawPass(PASS_TRANSLUCENT, psoTranslucent.Get(), true);
 
     // Dynamic (falling) blocks: draw opaque ones first, then translucent ones.
+    // Blocks sharing the same block type use the same mesh, so they are batched
+    // into one instanced draw call per type/pass (the per-instance body
+    // transforms come from vertex buffer slot 1).
     if (world.physics) {
         std::vector<DynamicBlockRender> dyn;
         world.physics->GatherDynamicBlocks(dyn);
         if (!dyn.empty()) {
+            int fi = g_gpu.frameIndex;
             cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            D3D12_VERTEX_BUFFER_VIEW instView = {
+                dynInstVB[fi]->GetGPUVirtualAddress(),
+                dynInstCapacity * sizeof(DrawInstanceData),
+                sizeof(DrawInstanceData),
+            };
+
+            auto fillInstance = [](DrawInstanceData& o, const DynamicBlockRender& d) {
+                o.flags[0] = d.x; o.flags[1] = d.y; o.flags[2] = d.z; o.flags[3] = 0.0f;
+                // Quaternion (qx,qy,qz,qw) -> 3x3 rotation columns, matching
+                // b3MakeMatrixFromQuat so the mesh tumbles with the body.
+                float qx = d.qx, qy = d.qy, qz = d.qz, qw = d.qw;
+                float xx = qx * qx, yy = qy * qy, zz = qz * qz;
+                float xy = qx * qy, xz = qx * qz, xw = qx * qw;
+                float yz = qy * qz, yw = qy * qw, zw = qz * qw;
+                o.rotCol0[0] = 1.0f - 2.0f * (yy + zz);
+                o.rotCol0[1] = 2.0f * (xy + zw);
+                o.rotCol0[2] = 2.0f * (xz - yw);
+                o.rotCol0[3] = 0.0f;
+                o.rotCol1[0] = 2.0f * (xy - zw);
+                o.rotCol1[1] = 1.0f - 2.0f * (xx + zz);
+                o.rotCol1[2] = 2.0f * (yz + xw);
+                o.rotCol1[3] = 0.0f;
+                o.rotCol2[0] = 2.0f * (xz + yw);
+                o.rotCol2[1] = 2.0f * (yz - xw);
+                o.rotCol2[2] = 1.0f - 2.0f * (xx + yy);
+                o.rotCol2[3] = 0.0f;
+            };
+
             for (int pass = 0; pass < 2; pass++) {
                 bool wantTranslucent = (pass == 1);
+                std::vector<const DynamicBlockRender*> items;
                 for (const auto& d : dyn) {
-                    const BlockDef& def = BlockDefOf(d.blockId);
-                    if (def.transparent != wantTranslucent) continue;
-                    ID3D12PipelineState* pso = wantTranslucent ? psoBlockTranslucent.Get() : psoBlockOpaque.Get();
-                    DrawConstants dc = {};
-                    dc.flags[0] = d.x; dc.flags[1] = d.y; dc.flags[2] = d.z; dc.flags[3] = 0.0f;
+                    if (BlockDefOf(d.blockId).transparent == wantTranslucent)
+                        items.push_back(&d);
+                }
+                if (items.empty()) continue;
 
-                    // Quaternion (qx,qy,qz,qw) -> 3x3 rotation columns, matching
-                    // b3MakeMatrixFromQuat so the mesh tumbles with the body.
-                    float qx = d.qx, qy = d.qy, qz = d.qz, qw = d.qw;
-                    float xx = qx * qx, yy = qy * qy, zz = qz * qz;
-                    float xy = qx * qy, xz = qx * qz, xw = qx * qw;
-                    float yz = qy * qz, yw = qy * qw, zw = qz * qw;
-                    dc.rotCol0[0] = 1.0f - 2.0f * (yy + zz);
-                    dc.rotCol0[1] = 2.0f * (xy + zw);
-                    dc.rotCol0[2] = 2.0f * (xz - yw);
-                    dc.rotCol1[0] = 2.0f * (xy - zw);
-                    dc.rotCol1[1] = 1.0f - 2.0f * (xx + zz);
-                    dc.rotCol1[2] = 2.0f * (yz + xw);
-                    dc.rotCol2[0] = 2.0f * (xz + yw);
-                    dc.rotCol2[1] = 2.0f * (yz - xw);
-                    dc.rotCol2[2] = 1.0f - 2.0f * (xx + yy);
+                // Sort by block id so equal mesh types are contiguous for one
+                // instanced draw call per type.
+                std::sort(items.begin(), items.end(), [](const DynamicBlockRender* a, const DynamicBlockRender* b) {
+                    return a->blockId < b->blockId;
+                });
 
-                    cmd->SetGraphicsRoot32BitConstants(1, 20, &dc, 0);
+                UINT count = (UINT)items.size();
+                if (count > dynInstCapacity) count = dynInstCapacity; // should never happen
+                for (UINT i = 0; i < count; i++)
+                    fillInstance(dynInstData[fi][i], *items[i]);
+
+                for (UINT start = 0; start < count; ) {
+                    UINT end = start + 1;
+                    while (end < count && items[end]->blockId == items[start]->blockId) end++;
+                    uint8_t blockId = items[start]->blockId;
+                    ID3D12PipelineState* pso = wantTranslucent ? psoBlockTranslucentInst.Get() : psoBlockOpaqueInst.Get();
                     cmd->SetPipelineState(pso);
-                    GpuMesh& m = GetBlockMesh(d.blockId);
-                    cmd->IASetVertexBuffers(0, 1, &m.vbv);
+                    GpuMesh& m = GetBlockMesh(blockId);
+                    D3D12_VERTEX_BUFFER_VIEW vbs[2] = { m.vbv, instView };
+                    cmd->IASetVertexBuffers(0, 2, vbs);
                     cmd->IASetIndexBuffer(&m.ibv);
-                    cmd->DrawIndexedInstanced((UINT)m.indexCount, 1, 0, 0, 0);
+                    cmd->DrawIndexedInstanced((UINT)m.indexCount, end - start, 0, 0, start);
                     stats.worldDrawCalls++;
                     stats.totalDrawCalls++;
+                    start = end;
                 }
             }
         }
@@ -1083,23 +1288,21 @@ void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
 
     UIVertex* v = uiData[fi];
     UINT used = 0;
-    auto pushQuad = [&](float x, float y, float w, float h, float u0, float v0, float u1, float v1) {
+    auto pushQuad = [&](float x, float y, float w, float h, float u0, float v0, float u1, float v1,
+                        float r, float g, float b, float a) {
+        if (used + 6 > uiCapacity) return;
         UIVertex q[6] = {
-            { x, y, u0, v0 }, { x + w, y, u1, v0 }, { x + w, y + h, u1, v1 },
-            { x, y, u0, v0 }, { x + w, y + h, u1, v1 }, { x, y + h, u0, v1 },
+            { x, y, u0, v0, r, g, b, a }, { x + w, y, u1, v0, r, g, b, a }, { x + w, y + h, u1, v1, r, g, b, a },
+            { x, y, u0, v0, r, g, b, a }, { x + w, y + h, u1, v1, r, g, b, a }, { x, y + h, u0, v1, r, g, b, a },
         };
         memcpy(v + used, q, sizeof(q));
         used += 6;
     };
-    auto drawQuad = [&](UINT start, float r, float g, float b, float a, bool useTex) {
-        DrawConstants dc = {};
-        dc.tint[0] = r; dc.tint[1] = g; dc.tint[2] = b; dc.tint[3] = a;
-        dc.flags[0] = useTex ? 1.0f : 0.0f;
-        cmd->SetGraphicsRoot32BitConstants(1, 20, &dc, 0);
-        cmd->DrawInstanced(6, 1, start, 0);
-        stats.uiDrawCalls++;
-        stats.totalDrawCalls++;
-    };
+
+    // All UI quads are textured (solid-color quads sample the white atlas tile),
+    // so the whole HUD is submitted as a single draw call.
+    float wu0, wv0, wu1, wv1;
+    g_atlas.TileUV(T_White, wu0, wv0, wu1, wv1);
 
     // Scale the UI relative to a 1080p reference so the crosshair and hotbar
     // stay a comfortable size at higher resolutions instead of shrinking to a
@@ -1110,10 +1313,10 @@ void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
     {
         float cw = 18.0f * uiScale;   // arm length
         float ct = 2.0f * uiScale;    // arm thickness
-        UINT h0 = used; pushQuad(W * 0.5f - cw * 0.5f, H * 0.5f - ct * 0.5f, cw, ct, 0, 0, 1, 1);
-        UINT h1 = used; pushQuad(W * 0.5f - ct * 0.5f, H * 0.5f - cw * 0.5f, ct, cw, 0, 0, 1, 1);
-        drawQuad(h0, 1.0f, 1.0f, 1.0f, 0.9f, false);
-        drawQuad(h1, 1.0f, 1.0f, 1.0f, 0.9f, false);
+        pushQuad(W * 0.5f - cw * 0.5f, H * 0.5f - ct * 0.5f, cw, ct, wu0, wv0, wu1, wv1,
+                 1.0f, 1.0f, 1.0f, 0.9f);
+        pushQuad(W * 0.5f - ct * 0.5f, H * 0.5f - cw * 0.5f, ct, cw, wu0, wv0, wu1, wv1,
+                 1.0f, 1.0f, 1.0f, 0.9f);
     }
 
     // Hotbar.
@@ -1129,13 +1332,13 @@ void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
             float sy = y0 + P;
 
             // Border (selected = white, else gray).
-            UINT border = used; pushQuad(sx - uiScale, sy - uiScale, S + 2.0f * uiScale, S + 2.0f * uiScale, 0, 0, 1, 1);
-            drawQuad(border, i == hotbarSlot ? 1.0f : 0.45f, i == hotbarSlot ? 1.0f : 0.45f,
-                     i == hotbarSlot ? 1.0f : 0.45f, i == hotbarSlot ? 1.0f : 0.7f, false);
+            float br = i == hotbarSlot ? 1.0f : 0.45f;
+            float ba = i == hotbarSlot ? 1.0f : 0.7f;
+            pushQuad(sx - uiScale, sy - uiScale, S + 2.0f * uiScale, S + 2.0f * uiScale,
+                     wu0, wv0, wu1, wv1, br, br, br, ba);
 
             // Slot background (translucent dark).
-            UINT bg = used; pushQuad(sx, sy, S, S, 0, 0, 1, 1);
-            drawQuad(bg, 0.05f, 0.05f, 0.05f, 0.55f, false);
+            pushQuad(sx, sy, S, S, wu0, wv0, wu1, wv1, 0.05f, 0.05f, 0.05f, 0.55f);
 
             // Item icon.
             uint8_t blk = hotbar[i];
@@ -1145,8 +1348,17 @@ void Renderer::DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount) {
             if (blk == B_LogOak) tile = T_LogSide;
             float u0, v0, u1, v1;
             g_atlas.TileUV(tile, u0, v0, u1, v1);
-            UINT icon = used; pushQuad(sx + inset, sy + inset, S - 2.0f * inset, S - 2.0f * inset, u0, v0, u1, v1);
-            drawQuad(icon, 1, 1, 1, 1, true);
+            pushQuad(sx + inset, sy + inset, S - 2.0f * inset, S - 2.0f * inset,
+                     u0, v0, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f);
         }
     }
+
+    // One draw call for the entire HUD.
+    DrawConstants dc = {};
+    dc.tint[0] = 1.0f; dc.tint[1] = 1.0f; dc.tint[2] = 1.0f; dc.tint[3] = 1.0f;
+    dc.flags[0] = 1.0f;
+    cmd->SetGraphicsRoot32BitConstants(1, 20, &dc, 0);
+    cmd->DrawInstanced(used, 1, 0, 0);
+    stats.uiDrawCalls++;
+    stats.totalDrawCalls++;
 }

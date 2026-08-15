@@ -1814,6 +1814,11 @@ void Renderer::DrawGrenadeSceneElements(const SceneState& sc, const GrenadeVisua
     for (const float3& p : gv->trajectory)
         DrawParticleCube(p, 0.07f, 1.0f, 1.0f, 1.0f, 0.35f, msaa);
 
+    // Gravity-gun launch lightning: glowing cubes along the jagged bolt path
+    // that connects the gun to the launched block for a few frames.
+    for (const ParticleRender& pr : gv->lightning)
+        DrawParticleCube(pr.pos, pr.size, pr.r, pr.g, pr.b, pr.a, msaa);
+
     // Explosion-position flashes: a hot core plus an expanding glow, so the
     // blast lights up at the detonation point instead of the whole screen.
     for (const FlashRender& fr : gv->flashes) {

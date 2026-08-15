@@ -56,6 +56,7 @@ struct GrenadeVisualState {
     std::vector<float3> trajectory;        // world-space parabola preview points
     std::vector<ParticleRender> particles; // explosion particles
     std::vector<FlashRender> flashes;      // explosion-position flashes
+    std::vector<ParticleRender> lightning; // gravity-gun launch lightning cubes
 };
 
 // Global scale for the held GLB gravity-gun model (defined in app.cpp next to

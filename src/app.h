@@ -81,6 +81,16 @@ private:
     int grabbedIndex = -1;
     float holdDist = 2.5f;   // how far in front of the eye the block floats
 
+    // Short-lived lightning bolt drawn between the gravity gun and the block
+    // it launches with a left-click (HL2-style primary fire).
+    struct GravityGunBolt {
+        float3 from, to;
+        float life = 0.0f, maxLife = 1.0f;
+        b3BodyId body = b3_nullBodyId;   // launched body; the bolt tracks it while alive
+    };
+    std::vector<GravityGunBolt> gravityBolts;
+    static constexpr float kGravityBoltLife = 0.22f;
+
     // Portal gun state. `portalGun` toggles the tool on/off (F key). While
     // active, left-click fires the blue portal and right-click fires the orange
     // portal (both attach to a targeted solid block's face).

@@ -626,11 +626,32 @@ void App::Tick() {
         if (input.breakL) {
             float3 fwd = dir;
             b3Vec3 launchVel = { fwd.x * 30.0f, fwd.y * 30.0f + 2.0f, fwd.z * 30.0f };
+            bool launched = false;
+            b3BodyId launchedBody = b3_nullBodyId;
+            float3 boltFrom = HeldModelWorldPos(held);
+            float3 boltTo = eye + fwd * 4.0f;
             if (grabbedIndex >= 0) {
+                b3BodyId body = physics.Dynamics()[grabbedIndex].body;
+                if (b3Body_IsValid(body)) {
+                    b3Vec3 p = b3Body_GetPosition(body);
+                    boltTo = { p.x, p.y, p.z };
+                    launchedBody = body;
+                    launched = true;
+                }
                 physics.EndHold(grabbedIndex, launchVel);
                 grabbedIndex = -1;
             } else if (dynCloser) {
-                physics.LaunchDynamic(dynHit.index, launchVel);
+                b3BodyId body = physics.Dynamics()[dynHit.index].body;
+                if (b3Body_IsValid(body)) {
+                    b3Vec3 p = b3Body_GetPosition(body);
+                    boltTo = { p.x, p.y, p.z };
+                    physics.LaunchDynamic(dynHit.index, launchVel);
+                    launchedBody = body;
+                    launched = true;
+                }
+            }
+            if (launched) {
+                gravityBolts.push_back({ boltFrom, boltTo, kGravityBoltLife, kGravityBoltLife, launchedBody });
             }
         }
         // Right click: grab the rigid body under the crosshair, or gently set
@@ -696,6 +717,18 @@ void App::Tick() {
     // Update thrown grenades (fuse + detonation) and explosion particles.
     UpdateGrenades(dt);
 
+    // Update gravity-gun launch lightning bolts. While the bolt is alive it
+    // tracks the launched body so the connection follows the flying block.
+    for (auto& b : gravityBolts) {
+        b.life -= dt;
+        if (b3Body_IsValid(b.body)) {
+            b3Vec3 p = b3Body_GetPosition(b.body);
+            b.to = { p.x, p.y, p.z };
+        }
+    }
+    gravityBolts.erase(std::remove_if(gravityBolts.begin(), gravityBolts.end(),
+        [](const GravityGunBolt& b) { return b.life <= 0.0f; }), gravityBolts.end());
+
     // Fill the per-frame grenade visual state (trajectory preview, particles,
     // explosion-position flashes) for the renderer.
     {
@@ -753,6 +786,55 @@ void App::Tick() {
             core.r = 1.00f; core.g = 0.97f; core.b = 0.88f;
             core.a = lifeT;
             grenadeVis.flashes.push_back(core);
+        }
+
+        // Gravity-gun launch lightning: a jagged, flickering bolt of small
+        // glowing cubes from the gun to the launched block.
+        grenadeVis.lightning.clear();
+        for (const auto& b : gravityBolts) {
+            float lifeT = Clamp(b.life / std::max(1e-4f, b.maxLife), 0.0f, 1.0f);
+            float3 a = b.from;
+            float3 c = b.to;
+            float3 d = c - a;
+            float len = Length(d);
+            if (len < 1e-4f) continue;
+            float3 dir = d / len;
+
+            float3 up = fabsf(dir.y) < 0.98f ? float3{ 0.0f, 1.0f, 0.0f }
+                                             : float3{ 1.0f, 0.0f, 0.0f };
+            float3 side1 = Normalize(Cross(dir, up));
+            float3 side2 = Normalize(Cross(dir, side1));
+
+            const int kSegs = 14;
+            float3 prev = a;
+            for (int i = 1; i <= kSegs; i++) {
+                float t = (float)i / (float)kSegs;
+                float3 p = a + d * t;
+                if (i < kSegs) {
+                    float spread = 0.10f * len * sinf((float)M_PI * t);
+                    uint32_t seed = (uint32_t)(b.life * 1000.0f) + (uint32_t)i * 3u;
+                    p.x += (HashF(Hash32(seed + 0u)) * 2.0f - 1.0f) * spread;
+                    p.y += (HashF(Hash32(seed + 1u)) * 2.0f - 1.0f) * spread;
+                    p.z += (HashF(Hash32(seed + 2u)) * 2.0f - 1.0f) * spread;
+                }
+                for (int j = 0; j < 4; j++) {
+                    float s = (float)j / 4.0f;
+                    ParticleRender pr;
+                    pr.pos = prev + (p - prev) * s;
+                    pr.size = 0.05f + 0.07f * lifeT;
+                    pr.r = 0.60f; pr.g = 0.85f; pr.b = 1.0f;
+                    pr.a = lifeT;
+                    grenadeVis.lightning.push_back(pr);
+                }
+                prev = p;
+            }
+
+            ParticleRender impact;
+            impact.pos = c;
+            impact.size = 0.16f + 0.12f * lifeT;
+            impact.r = 0.75f; impact.g = 0.92f; impact.b = 1.0f;
+            impact.a = lifeT * 0.9f;
+            grenadeVis.lightning.push_back(impact);
         }
     }
 

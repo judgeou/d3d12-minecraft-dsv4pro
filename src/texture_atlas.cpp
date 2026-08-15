@@ -329,6 +329,45 @@ void MakeMushroom(Image& img) {
         }
 }
 
+void MakeGrenade(Image& img) {
+    // Dark olive-green grenade body with a highlight, plus a black cross/band
+    // so it reads clearly as a grenade even at 16x16.
+    img.Clear();
+    // Body: rounded-ish diamond silhouette with an olive speckle.
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++) {
+            int dx = x - 8, dy = y - 8;
+            int d2 = dx * dx + dy * dy;
+            if (d2 <= 52) {
+                float n = (PNoise(x, y, 331) - 0.5f) * 40.0f;
+                img.Set(x, y,
+                    (uint8_t)Clamp((int)(72 + n), 0, 255),
+                    (uint8_t)Clamp((int)(96 + n), 0, 255),
+                    (uint8_t)Clamp((int)(46 + n), 0, 255));
+            }
+        }
+    // Darker cross bands (vertical and horizontal).
+    for (int y = 4; y <= 11; y++) {
+        for (int x = 3; x <= 12; x++) {
+            int dx = x - 8, dy = y - 8;
+            if (dx * dx + dy * dy > 52) continue;
+            if (x == 8 || y == 8) img.Set(x, y, 28, 34, 18);
+        }
+    }
+    // Horizontal band lines.
+    for (int x = 3; x <= 12; x++) {
+        if ((x - 8) * (x - 8) + (4 - 8) * (4 - 8) <= 52) img.Set(x, 4, 28, 34, 18);
+        if ((x - 8) * (x - 8) + (11 - 8) * (11 - 8) <= 52) img.Set(x, 11, 28, 34, 18);
+    }
+    // Top highlight.
+    for (int y = 2; y <= 6; y++)
+        for (int x = 4; x <= 11; x++) {
+            int dx = x - 8, dy = y - 8;
+            if (dx * dx + dy * dy <= 52 && PNoise(x, y, 332) > 0.72f)
+                img.Set(x, y, 110, 140, 70);
+        }
+}
+
 typedef void (*TileFn)(Image&);
 
 void GenerateTiles(std::vector<Image>& tiles) {
@@ -363,6 +402,7 @@ void GenerateTiles(std::vector<Image>& tiles) {
     MakeFlower(tiles[T_FlowerRed], 220, 40, 40, 241);
     MakeFlower(tiles[T_FlowerYellow], 235, 220, 60, 242);
     MakeMushroom(tiles[T_Mushroom]);
+    MakeGrenade(tiles[T_Grenade]);
 }
 
 // 2x2 box filter downscale, alpha-weighted for RGB.

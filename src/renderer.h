@@ -35,6 +35,29 @@ struct HeldItemTransform {
     mat4 model;
 };
 
+// One screen-space-agnostic particle cube (used for the grenade trajectory
+// preview and the explosion fire/smoke particles).
+struct ParticleRender {
+    float3 pos;
+    float size;
+    float r, g, b, a;
+};
+
+// A short-lived, expanding flash rendered at the explosion position (instead of
+// a full-screen flash).
+struct FlashRender {
+    float3 pos;
+    float size;
+    float r, g, b, a;
+};
+
+// Per-frame grenade visual state filled by the App and consumed by Renderer.
+struct GrenadeVisualState {
+    std::vector<float3> trajectory;        // world-space parabola preview points
+    std::vector<ParticleRender> particles; // explosion particles
+    std::vector<FlashRender> flashes;      // explosion-position flashes
+};
+
 // Draw-call counts collected by Renderer::Render (one frame's worth).
 struct RenderStats {
     int skyDrawCalls = 0;
@@ -65,6 +88,7 @@ public:
     ComPtr<ID3D12PipelineState> psoHeldOpaque, psoHeldCutout, psoHeldTranslucent;
     ComPtr<ID3D12PipelineState> psoPortal;
     ComPtr<ID3D12PipelineState> psoPortalTex;
+    ComPtr<ID3D12PipelineState> psoParticle;
     ComPtr<ID3D12RootSignature> blitRootSignature;
 
     ComPtr<ID3D12Resource> uiVB[GpuContext::kMaxFrameCount];
@@ -77,15 +101,19 @@ public:
 
     void Init();
     void Render(World& world, const SceneState& sc, int hotbarSlot, const uint8_t* hotbar, int hotbarCount,
-                const HeldItemTransform& held, bool gravityGun, bool portalGun, const PortalSystem* portals);
+                const HeldItemTransform& held, uint8_t heldBlockId, bool gravityGun, bool portalGun,
+                const GrenadeVisualState* grenadeVis, const PortalSystem* portals);
 
 private:
     ComPtr<ID3DBlob> Compile(const char* entry, const char* target);
     void CreateUiBuffers();
     void CreateInstanceBuffers();
-    void RenderScene(World& world, const SceneState& sc, const PortalSystem* portals, bool mainToBackBuffer);
+    void RenderScene(World& world, const SceneState& sc, const PortalSystem* portals, bool mainToBackBuffer,
+                     const GrenadeVisualState* grenadeVis);
     void BlitScene();
     void DrawHeldItem(const SceneState& sc, const HeldItemTransform& held, uint8_t blockId, bool gravityGun, bool portalGun);
+    void DrawGrenadeSceneElements(const SceneState& sc, const GrenadeVisualState* gv);
+    void DrawParticleCube(const float3& pos, float size, float r, float g, float b, float a);
     void DrawUI(int hotbarSlot, const uint8_t* hotbar, int hotbarCount);
 
     // ---------- Portal recursive rendering ----------

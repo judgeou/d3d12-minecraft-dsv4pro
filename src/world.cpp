@@ -67,8 +67,8 @@ uint8_t World::GetBlock(int x, int y, int z) {
     return c->GetBlock(lx, y, lz);
 }
 
-void World::SetBlock(int x, int y, int z, uint8_t b) {
-    if (y < 0 || y >= CHUNK_H) return;
+Chunk* World::SetBlockInternal(int x, int y, int z, uint8_t b) {
+    if (y < 0 || y >= CHUNK_H) return nullptr;
     int cx = (int)floorf((float)x / CHUNK_X);
     int cz = (int)floorf((float)z / CHUNK_Z);
     Chunk* c = GetOrCreateChunk(cx, cz);
@@ -82,9 +82,19 @@ void World::SetBlock(int x, int y, int z, uint8_t b) {
     if (lx == CHUNK_X - 1) { Chunk* n = GetChunk(cx + 1, cz); if (n) n->dirty = true; }
     if (lz == 0) { Chunk* n = GetChunk(cx, cz - 1); if (n) n->dirty = true; }
     if (lz == CHUNK_Z - 1) { Chunk* n = GetChunk(cx, cz + 1); if (n) n->dirty = true; }
+    return c;
+}
+
+void World::SetBlock(int x, int y, int z, uint8_t b) {
+    Chunk* c = SetBlockInternal(x, y, z, b);
+    if (!c) return;
     // Keep the physics collider in sync immediately (not waiting for a mesh
     // rebuild) so the edited voxel is collision-correct this frame.
     if (physics) physics->SyncChunk(*c);
+}
+
+void World::SetBlockNoSync(int x, int y, int z, uint8_t b) {
+    SetBlockInternal(x, y, z, b);
 }
 
 // ---------------------------------------------------------------------------

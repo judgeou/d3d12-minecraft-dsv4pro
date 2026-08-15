@@ -28,6 +28,7 @@ enum BlockId : uint8_t {
     B_FlowerRed,
     B_FlowerYellow,
     B_Mushroom,
+    B_Grenade,
     B_Count
 };
 
@@ -72,6 +73,7 @@ enum TileId {
     T_FlowerRed,
     T_FlowerYellow,
     T_Mushroom,
+    T_Grenade,
     T_Count
 };
 

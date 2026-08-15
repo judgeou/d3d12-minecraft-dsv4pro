@@ -50,6 +50,10 @@ public:
 
     uint8_t GetBlock(int x, int y, int z);
     void SetBlock(int x, int y, int z, uint8_t b);
+    // Like SetBlock, but does NOT immediately rebuild the chunk's static
+    // physics collider. Used by bulk edits (explosions) so the collider is
+    // rebuilt exactly once per touched chunk afterwards.
+    void SetBlockNoSync(int x, int y, int z, uint8_t b);
 
     void GenerateChunk(int cx, int cz);
     void BuildChunkMesh(Chunk& c);
@@ -69,6 +73,7 @@ public:
     void FindSpawn(float& x, float& y, float& z);
 
 private:
+    Chunk* SetBlockInternal(int x, int y, int z, uint8_t b);
     void GenerateColumn(int x, int z, Chunk& c);
     void BuildTree(Chunk& c, int lx, int trunkBaseY, int lz);
 };

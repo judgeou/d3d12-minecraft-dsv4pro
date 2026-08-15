@@ -26,4 +26,5 @@ const BlockDef g_blockDefs[B_Count] = {
     /* B_FlowerRed   */ { "flower_red", false, false, true,  T_FlowerRed,  T_FlowerRed,  T_FlowerRed },
     /* B_FlowerYellow*/ { "flower_yellow", false, false, true, T_FlowerYellow, T_FlowerYellow, T_FlowerYellow },
     /* B_Mushroom    */ { "mushroom",   false, false, true,  T_Mushroom,   T_Mushroom,   T_Mushroom },
+    /* B_Grenade     */ { "grenade",    true,  false, false, T_Grenade,    T_Grenade,    T_Grenade },
 };

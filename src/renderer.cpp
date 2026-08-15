@@ -154,6 +154,7 @@ void Renderer::Init() {
     ComPtr<ID3DBlob> psHeldTrans = CompileShader("PSMain_HeldTranslucent", "ps_5_0");
     ComPtr<ID3DBlob> psPortal = CompileShader("PSMain_Portal", "ps_5_0");
     ComPtr<ID3DBlob> psPortalTex = CompileShader("PSMain_PortalTex", "ps_5_0");
+    ComPtr<ID3DBlob> psParticle = CompileShader("PSMain_Particle", "ps_5_0");
 
     ID3D12RootSignature* rs = g_gpu.rootSignature.Get();
 
@@ -209,6 +210,9 @@ void Renderer::Init() {
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     // Portal opening that displays the paired portal's view (recursive texture).
     psoPortalTex = MakePso(rs, vsBlock.Get(), psPortalTex.Get(), worldLayout, 3,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
+    // Solid-color small cubes for the grenade trajectory and explosion particles.
+    psoParticle = MakePso(rs, vsBlock.Get(), psParticle.Get(), worldLayout, 3,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, AlphaBlend(), false, D3D12_COMPARISON_FUNC_LESS);
     psoSky = MakePso(rs, vsSky.Get(), psSky.Get(), nullptr, 0,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, OpaqueBlend(), false, D3D12_COMPARISON_FUNC_ALWAYS);
@@ -772,20 +776,22 @@ void Renderer::BuildPortalScene(const SceneState& mainSc, const Portal& src, con
 
 void Renderer::Render(World& world, const SceneState& sc,
                       int hotbarSlot, const uint8_t* hotbar, int hotbarCount,
-                      const HeldItemTransform& held, bool gravityGun, bool portalGun,
-                      const PortalSystem* portals) {
+                      const HeldItemTransform& held, uint8_t heldBlockId,
+                      bool gravityGun, bool portalGun,
+                      const GrenadeVisualState* grenadeVis, const PortalSystem* portals) {
     stats = RenderStats{};
     // At 100% render scale the scene target has the same size as the window, so
     // render the main scene straight into the back buffer and skip the fullscreen
     // blit draw call entirely.
     bool native = (g_gpu.sceneWidth == g_gpu.width && g_gpu.sceneHeight == g_gpu.height);
-    RenderScene(world, sc, portals, native);
+    RenderScene(world, sc, portals, native, grenadeVis);
     if (!native) BlitScene();   // offscreen target -> back buffer (render scale != 1)
-    DrawHeldItem(sc, held, hotbar[hotbarSlot], gravityGun, portalGun);   // held item / guns -> back buffer
+    DrawHeldItem(sc, held, heldBlockId, gravityGun, portalGun);   // held item / guns -> back buffer
     DrawUI(hotbarSlot, hotbar, hotbarCount);   // HUD -> back buffer (native resolution)
 }
 
-void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSystem* portals, bool mainToBackBuffer) {
+void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSystem* portals, bool mainToBackBuffer,
+                             const GrenadeVisualState* grenadeVis) {
     // 递归渲染传送门纹理：对于每一扇门，用"穿过它看到另一扇门外"的视差虚拟相机渲染
     // 一份世界画面，写入该门的 ping-pong 纹理缓冲。多层迭代实现门中门。
     bool haveTargets = portals && g_gpu.PortalTargetsEnabled();
@@ -884,6 +890,11 @@ void Renderer::RenderScene(World& world, const SceneState& sc, const PortalSyste
             DrawPortalOpening(portals->Get(c), c, sampleTex, finalReadBuf);
         }
     }
+
+    // Grenade trajectory preview + explosion particles (main scene only; portal
+    // views keep rendering just the world).
+    if (grenadeVis)
+        DrawGrenadeSceneElements(sc, grenadeVis);
 }
 
 void Renderer::RenderPortalView(World& world, const SceneState& sc, int color,
@@ -1253,6 +1264,54 @@ void Renderer::DrawHeldItem(const SceneState& sc, const HeldItemTransform& held,
     cmd->IASetVertexBuffers(0, 1, &m.vbv);
     cmd->IASetIndexBuffer(&m.ibv);
     cmd->DrawIndexedInstanced((UINT)m.indexCount, 1, 0, 0, 0);
+    stats.totalDrawCalls++;
+}
+
+void Renderer::DrawGrenadeSceneElements(const SceneState& sc, const GrenadeVisualState* gv) {
+    if (!gv) return;
+
+    // Trajectory preview: small translucent white cubes along the predicted
+    // flight path.
+    for (const float3& p : gv->trajectory)
+        DrawParticleCube(p, 0.07f, 1.0f, 1.0f, 1.0f, 0.35f);
+
+    // Explosion-position flashes: a hot core plus an expanding glow, so the
+    // blast lights up at the detonation point instead of the whole screen.
+    for (const FlashRender& fr : gv->flashes) {
+        DrawParticleCube(fr.pos, fr.size, fr.r, fr.g, fr.b, fr.a);
+    }
+
+    // Explosion fire/smoke particles.
+    for (const ParticleRender& pr : gv->particles)
+        DrawParticleCube(pr.pos, pr.size, pr.r, pr.g, pr.b, pr.a);
+}
+
+void Renderer::DrawParticleCube(const float3& pos, float size, float r, float g, float b, float a) {
+    auto* cmd = g_gpu.cmdList.Get();
+
+    DrawConstants dc = {};
+    dc.tint[0] = r;
+    dc.tint[1] = g;
+    dc.tint[2] = b;
+    dc.tint[3] = a;
+    dc.flags[0] = pos.x;
+    dc.flags[1] = pos.y;
+    dc.flags[2] = pos.z;
+    dc.flags[3] = 1.0f;
+    dc.rotCol0[0] = size; dc.rotCol0[1] = 0.0f; dc.rotCol0[2] = 0.0f; dc.rotCol0[3] = 0.0f;
+    dc.rotCol1[0] = 0.0f; dc.rotCol1[1] = size; dc.rotCol1[2] = 0.0f; dc.rotCol1[3] = 0.0f;
+    dc.rotCol2[0] = 0.0f; dc.rotCol2[1] = 0.0f; dc.rotCol2[2] = size; dc.rotCol2[3] = 0.0f;
+    cmd->SetGraphicsRoot32BitConstants(1, 20, &dc, 0);
+
+    cmd->SetPipelineState(psoParticle.Get());
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    // Any unit cube works: PSMain_Particle ignores the atlas texture.
+    GpuMesh& m = GetBlockMesh(B_Stone);
+    cmd->IASetVertexBuffers(0, 1, &m.vbv);
+    cmd->IASetIndexBuffer(&m.ibv);
+    cmd->DrawIndexedInstanced((UINT)m.indexCount, 1, 0, 0, 0);
+    stats.worldDrawCalls++;
     stats.totalDrawCalls++;
 }
 

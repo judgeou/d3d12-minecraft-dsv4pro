@@ -87,6 +87,12 @@ public:
     // dynamic block at `targetIndex`, placing it one block away on the air side.
     void SpawnGluedBlock(int targetIndex, uint8_t blockId, int nx, int ny, int nz);
 
+    // Spawn a hand-grenade projectile at a continuous world position with an
+    // initial velocity. The body is a rotation-free unit cube carrying the
+    // B_Grenade block id (so it renders through the normal dynamic-block path),
+    // with extra restitution so it bounces. Returns its index in Dynamics().
+    int SpawnGrenade(const b3Vec3& pos, const b3Vec3& vel);
+
     const std::vector<DynamicBlock>& Dynamics() const { return dynamics; }
     void GatherDynamicBlocks(std::vector<DynamicBlockRender>& out) const;
 

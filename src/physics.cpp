@@ -273,6 +273,32 @@ void PhysicsWorld::SpawnGluedBlock(int targetIndex, uint8_t blockId, int nx, int
     dynamics.push_back(db);
 }
 
+int PhysicsWorld::SpawnGrenade(const b3Vec3& pos, const b3Vec3& vel) {
+    if (!initialized) return -1;
+
+    b3BodyId body = CreateDynamicCube(pos.x, pos.y, pos.z);
+
+    // A grenade is a projectile, not a falling voxel: allow it to tumble and
+    // bounce. CreateDynamicCube locks rotation for voxel debris; unlock it here.
+    b3MotionLocks locks = { false, false, false, false, false, false };
+    b3Body_SetMotionLocks(body, locks);
+
+    // Give the grenade's shape some restitution so it bounces off terrain.
+    b3ShapeId shapes[1];
+    if (b3Body_GetShapes(body, shapes, 1) > 0)
+        b3Shape_SetRestitution(shapes[0], 0.55f);
+
+    b3Body_SetLinearVelocity(body, vel);
+    b3Body_SetAngularVelocity(body, b3Vec3{ 1.5f, 4.0f, -2.0f });
+    b3Body_SetAwake(body, true);
+
+    DynamicBlock db;
+    db.body = body;
+    db.blockId = B_Grenade;
+    dynamics.push_back(db);
+    return (int)dynamics.size() - 1;
+}
+
 DynamicBlockHit PhysicsWorld::RaycastDynamic(const b3Vec3& origin, const b3Vec3& dir, float maxDist) const {
     DynamicBlockHit best;
     best.dist = maxDist;

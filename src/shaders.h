@@ -171,6 +171,14 @@ float4 PSMain_PortalTex(PSIn i) : SV_TARGET {
     return float4(c.rgb, tint.a);
 }
 
+// ---------------- Solid-color particle / trajectory cubes ----------------
+// Uses VSMain_Block (flags.xyz = center, rotCol0/1/2 = scale/orientation) to
+// draw small colored cubes for the grenade trajectory and explosion effects.
+float4 PSMain_Particle(PSIn i) : SV_TARGET {
+    if (!ClipWorldPosition(i.worldPos)) discard;
+    return float4(tint.rgb, tint.a);
+}
+
 // ---------------- Held block (bottom-right HUD preview) ----------------
 // The corner-view projection and the item's camera-space model matrix are
 // combined into `viewProj` on the CPU (view = identity). i.worldPos is the

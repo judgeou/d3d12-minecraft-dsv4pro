@@ -25,8 +25,13 @@ public:
 private:
     void BuildScene(SceneState& sc);
     void HandleInput();
-    void ComputeHeldTransform(HeldItemTransform& out, float dt);
+    void ComputeHeldTransform(HeldItemTransform& out, float dt, uint8_t heldBlockId);
+    float3 HeldModelWorldPos(const HeldItemTransform& held) const;
     void Tick();
+    void UpdateGrenades(float dt);
+    void ExplodeGrenade(const b3Vec3& center);
+    void SpawnExplosionParticles(const float3& center);
+    int FindDynamicIndex(b3BodyId body);
     void RunScreenshot();
     void RunPortalShot();
     void RunSelfTest();
@@ -73,9 +78,35 @@ private:
     // portal (both attach to a targeted solid block's face).
     bool portalGun = false;
 
+    // Grenade state. `grenadeMode` toggles the tool on/off (Q key). Thrown
+    // grenades are tracked by Box3D body id (indices can shift when a dynamic
+    // block is destroyed), and the timer counts down to detonation.
+    struct GrenadeEnt {
+        b3BodyId body = b3_nullBodyId;
+        float timer = 0.0f;
+    };
+    struct ExplosionParticle {
+        float3 pos, vel;
+        float life = 0.0f, maxLife = 1.0f;
+        float size = 0.1f;
+        float r = 1.0f, g = 1.0f, b = 1.0f;
+    };
+    struct ExplosionFlash {
+        float3 pos;
+        float life = 0.0f, maxLife = 1.0f;
+    };
+    bool grenadeMode = false;
+    static constexpr float kGrenadeSpeed = 26.0f;
+    static constexpr float kGrenadeFuse = 2.0f;
+    static constexpr float kExplosionRadius = 4.0f;
+    std::vector<GrenadeEnt> grenades;
+    std::vector<ExplosionParticle> particles;
+    std::vector<ExplosionFlash> flashes;
+    GrenadeVisualState grenadeVis;
+
     float mouseDX = 0.0f, mouseDY = 0.0f;
     int wheelDelta = 0;
-    bool prevL = false, prevR = false, prevF = false, prevG = false, prevV = false;
+    bool prevL = false, prevR = false, prevF = false, prevG = false, prevV = false, prevQ = false;
 
     // Held-item preview animation state.
     float heldBobPhase = 0.0f;    // advances with walking speed

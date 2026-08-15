@@ -1,6 +1,7 @@
 #include "app.h"
 #include "noise.h"
 #include "png.h"
+#include <unordered_set>
 
 static App* s_app = nullptr;
 
@@ -201,7 +202,7 @@ void App::BuildScene(SceneState& sc) {
     sc.fogStart = sc.fogEnd * 0.25f;
 }
 
-void App::ComputeHeldTransform(HeldItemTransform& out, float dt) {
+void App::ComputeHeldTransform(HeldItemTransform& out, float dt, uint8_t heldBlockId) {
     // Slot-switch raise: trigger when the selected slot changes.
     if (hotbarSlot != prevHotbarSlot) {
         heldSwitchTimer = 1.0f;
@@ -235,7 +236,7 @@ void App::ComputeHeldTransform(HeldItemTransform& out, float dt) {
     const float baseRoll = 0.10f;
 
     // Plants (cross blocks) are held as a billboard facing the camera.
-    bool cross = BlockDefOf(hotbar[hotbarSlot]).cross;
+    bool cross = BlockDefOf(heldBlockId).cross;
 
     float3 off = basePos;
     float breathe = sinf(heldBreathTime * 1.4f);
@@ -266,6 +267,44 @@ void App::ComputeHeldTransform(HeldItemTransform& out, float dt) {
     out.model = MatMul(TranslateMat(off), MatMul(Rswing, MatMul(Rhold, ScaleMat(scale))));
 }
 
+float3 App::HeldModelWorldPos(const HeldItemTransform& held) const {
+    // The held-item model matrix maps the unit cube into VIEW space (the corner
+    // preview uses an identity view). Its translation is therefore the model
+    // center in view space.
+    float3 vm = { held.model.m[3][0], held.model.m[3][1], held.model.m[3][2] };
+
+    // Project that view-space point through the same corner-view projection the
+    // held-item pass uses, so we get the exact screen pixel of the model.
+    mat4 heldProj = PerspectiveFovLH(60.0f * (float)M_PI / 180.0f, 1.0f, 0.05f, 10.0f);
+    float clipX = heldProj.m[0][0] * vm.x + heldProj.m[1][0] * vm.y + heldProj.m[2][0] * vm.z + heldProj.m[3][0];
+    float clipY = heldProj.m[0][1] * vm.x + heldProj.m[1][1] * vm.y + heldProj.m[2][1] * vm.z + heldProj.m[3][1];
+    float clipW = heldProj.m[0][3] * vm.x + heldProj.m[1][3] * vm.y + heldProj.m[2][3] * vm.z + heldProj.m[3][3];
+    if (fabsf(clipW) < 1e-5f) clipW = 1e-5f;
+    float ndcX = clipX / clipW;
+    float ndcY = clipY / clipW;
+
+    float W = (float)width, H = (float)height;
+    float S = std::min(W, H) * 0.28f;
+    float margin = 8.0f;
+    float vx = W - S - margin;
+    float vy = H - S - margin;
+    float screenX = vx + (ndcX * 0.5f + 0.5f) * S;
+    float screenY = vy + (0.5f - ndcY * 0.5f) * S;
+
+    // Unproject that screen pixel through the MAIN scene projection at the
+    // held-model depth, giving a view-space point that the main camera will
+    // render at the same screen location as the corner-preview model.
+    float aspect = (float)g_gpu.sceneWidth / (float)g_gpu.sceneHeight;
+    float yScale = 1.0f / tanf(70.0f * (float)M_PI / 180.0f * 0.5f);
+    float xScale = yScale / aspect;
+    float depth = vm.z > 0.05f ? vm.z : 0.82f;
+    float ndcMainX = 2.0f * screenX / W - 1.0f;
+    float ndcMainY = 1.0f - 2.0f * screenY / H;
+    float3 viewPoint = { ndcMainX * depth / xScale, ndcMainY * depth / yScale, depth };
+
+    return TransformPoint(MatInverse(player.ViewMatrix()), viewPoint);
+}
+
 void App::HandleInput() {
     input = InputState();
 
@@ -282,6 +321,7 @@ void App::HandleInput() {
         prevF = keyDown('F');
         prevG = keyDown('G');
         prevV = keyDown('V');
+        prevQ = keyDown('Q');
         return;
     }
 
@@ -313,6 +353,10 @@ void App::HandleInput() {
     input.gravityGunToggle = curG && !prevG;
     prevG = curG;
 
+    bool curQ = keyDown('Q');
+    input.grenadeToggle = curQ && !prevQ;
+    prevQ = curQ;
+
     input.mouseDX = mouseCaptured ? mouseDX : 0;
     input.mouseDY = mouseCaptured ? mouseDY : 0;
     mouseDX = 0; mouseDY = 0;
@@ -320,9 +364,13 @@ void App::HandleInput() {
     input.hotbarDelta = wheelDelta;
     wheelDelta = 0;
 
-    // Hotbar selection via number keys.
+    // Hotbar selection via number keys. Selecting a block exits grenade mode,
+    // mirroring the way the portal/gravity guns are mutually exclusive tools.
     for (int i = 0; i < kHotbarCount; i++) {
-        if (keyDown('1' + i)) hotbarSlot = i;
+        if (keyDown('1' + i)) {
+            hotbarSlot = i;
+            grenadeMode = false;
+        }
     }
 }
 
@@ -340,10 +388,12 @@ void App::Tick() {
 
     if (input.flyToggle) player.flying = !player.flying;
     if (input.gravityGunToggle) {
-        // Mutually exclusive tool: turning the gravity gun on turns the portal
-        // gun off, and vice versa.
+        // Mutually exclusive tools: turning one on turns the others off.
         gravityGun = !gravityGun;
-        if (gravityGun) portalGun = false;
+        if (gravityGun) {
+            portalGun = false;
+            grenadeMode = false;
+        }
         // Turning the gun off gently releases whatever it was holding.
         if (!gravityGun && grabbedIndex >= 0) {
             physics.EndHold(grabbedIndex, b3Vec3_zero);
@@ -354,6 +404,18 @@ void App::Tick() {
         portalGun = !portalGun;
         if (portalGun) {
             gravityGun = false;
+            grenadeMode = false;
+            if (grabbedIndex >= 0) {
+                physics.EndHold(grabbedIndex, b3Vec3_zero);
+                grabbedIndex = -1;
+            }
+        }
+    }
+    if (input.grenadeToggle) {
+        grenadeMode = !grenadeMode;
+        if (grenadeMode) {
+            gravityGun = false;
+            portalGun = false;
             if (grabbedIndex >= 0) {
                 physics.EndHold(grabbedIndex, b3Vec3_zero);
                 grabbedIndex = -1;
@@ -363,6 +425,7 @@ void App::Tick() {
     if (input.hotbarDelta != 0) {
         hotbarSlot = (hotbarSlot - input.hotbarDelta / 120) % kHotbarCount;
         if (hotbarSlot < 0) hotbarSlot += kHotbarCount;
+        grenadeMode = false;
     }
 
     // Mouse look.
@@ -396,6 +459,12 @@ void App::Tick() {
     portals.UpdatePlayer(player);
     portals.UpdateDynamics(physics);
 
+    // Compute the held-item transform once before interaction so grenade throws
+    // and the trajectory preview can originate from the bottom-right model.
+    uint8_t heldBlockId = grenadeMode ? B_Grenade : hotbar[hotbarSlot];
+    HeldItemTransform held;
+    ComputeHeldTransform(held, dt, heldBlockId);
+
     // Block interaction.
     HitResult hit = player.Raycast(6.0f);
     float3 eye = player.EyePos();
@@ -405,7 +474,35 @@ void App::Tick() {
     bool dynCloser = dynHit.index >= 0 && (!hit.hit || dynHit.dist < hit.dist);
     uint8_t blk = hotbar[hotbarSlot];
 
-    if (portalGun) {
+    // Grenade launch parameters. The launch point is the held model's screen
+    // position (bottom-right), unprojected into the world; the launch direction
+    // is from that point toward whatever the crosshair is aiming at.
+    float3 grenadeMuzzleWorld;
+    float3 grenadeThrowVel;
+    if (grenadeMode) {
+        grenadeMuzzleWorld = HeldModelWorldPos(held);
+        float aimDist = hit.hit ? Clamp(hit.dist, 1.0f, 20.0f) : 12.0f;
+        float3 target = eye + dir * aimDist;
+        float3 toTarget = target - grenadeMuzzleWorld;
+        float len = Length(toTarget);
+        float3 throwDir = len > 1e-4f ? toTarget / len : dir;
+        grenadeThrowVel = throwDir * kGrenadeSpeed;
+    }
+
+    if (grenadeMode) {
+        // ---- Grenade mode ----
+        // Left click throws a grenade from the bottom-right held model, toward
+        // the crosshair. The grenade is a Box3D dynamic body, so gravity,
+        // bouncing and collisions are all handled by the physics world.
+        if (input.breakL) {
+            int idx = physics.SpawnGrenade(
+                b3Vec3{ grenadeMuzzleWorld.x, grenadeMuzzleWorld.y, grenadeMuzzleWorld.z },
+                b3Vec3{ grenadeThrowVel.x, grenadeThrowVel.y, grenadeThrowVel.z });
+            if (idx >= 0) {
+                grenades.push_back({ physics.Dynamics()[idx].body, kGrenadeFuse });
+            }
+        }
+    } else if (portalGun) {
         // ---- Portal gun mode ----
         // Left click fires the blue portal, right click the orange one. The shot
         // only supplies the position and orientation: the portal is placed as a
@@ -518,6 +615,69 @@ void App::Tick() {
         }
     }
 
+    // Update thrown grenades (fuse + detonation) and explosion particles.
+    UpdateGrenades(dt);
+
+    // Fill the per-frame grenade visual state (trajectory preview, particles,
+    // explosion-position flashes) for the renderer.
+    {
+        grenadeVis.trajectory.clear();
+        if (grenadeMode) {
+            // Predict the flight path from the bottom-right held model, using
+            // the same launch point/velocity the actual throw will use, until
+            // it hits a solid block or the ground, or until the fuse would
+            // detonate anyway.
+            float3 o = grenadeMuzzleWorld;
+            float3 v0 = grenadeThrowVel;
+            const float g = -28.0f;
+            const float step = 0.05f;
+            for (int i = 1; i <= (int)(kGrenadeFuse / step); i++) {
+                float t = i * step;
+                float3 p = {
+                    o.x + v0.x * t,
+                    o.y + v0.y * t + 0.5f * g * t * t,
+                    o.z + v0.z * t
+                };
+                if (p.y < 0.0f) break;
+                int bx = (int)floorf(p.x), by = (int)floorf(p.y), bz = (int)floorf(p.z);
+                if (IsSolidBlock(world.GetBlock(bx, by, bz))) break;
+                grenadeVis.trajectory.push_back(p);
+            }
+        }
+        grenadeVis.particles.clear();
+        for (const auto& p : particles) {
+            float lifeT = p.life / std::max(1e-4f, p.maxLife);
+            ParticleRender pr;
+            pr.pos = p.pos;
+            pr.size = p.size * (0.4f + 0.6f * lifeT);
+            pr.r = p.r;
+            pr.g = p.g;
+            pr.b = p.b;
+            pr.a = Clamp(lifeT, 0.0f, 1.0f);
+            grenadeVis.particles.push_back(pr);
+        }
+
+        // Explosion flash at the detonation point: an expanding orange glow and
+        // a smaller white-hot core. Both fade out over the flash lifetime.
+        grenadeVis.flashes.clear();
+        for (const auto& f : flashes) {
+            float lifeT = f.life / std::max(1e-4f, f.maxLife);
+            FlashRender glow;
+            glow.pos = f.pos;
+            glow.size = 0.9f + (1.0f - lifeT) * 2.6f;
+            glow.r = 1.00f; glow.g = 0.72f; glow.b = 0.28f;
+            glow.a = lifeT * 0.80f;
+            grenadeVis.flashes.push_back(glow);
+
+            FlashRender core;
+            core.pos = f.pos;
+            core.size = glow.size * 0.42f;
+            core.r = 1.00f; core.g = 0.97f; core.b = 0.88f;
+            core.a = lifeT;
+            grenadeVis.flashes.push_back(core);
+        }
+    }
+
     // Day/night cycle (about 2 minutes per full day).
     dayTime += dt / 120.0f;
     if (dayTime >= 1.0f) dayTime -= 1.0f;
@@ -525,10 +685,8 @@ void App::Tick() {
     SceneState sc;
     BuildScene(sc);
 
-    HeldItemTransform held;
-    ComputeHeldTransform(held, dt);
-
-    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, gravityGun, portalGun, &portals);
+    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, heldBlockId,
+                    gravityGun, portalGun, &grenadeVis, &portals);
 
     // Dear ImGui performance panel, drawn on top of the scene.
     DebugStats stats;
@@ -590,6 +748,234 @@ void App::GatherStats(DebugStats& s, float dtMs) {
     s.dayTime = dayTime;
 }
 
+int App::FindDynamicIndex(b3BodyId body) {
+    const auto& dyns = physics.Dynamics();
+    for (int i = 0; i < (int)dyns.size(); i++) {
+        if (B3_ID_EQUALS(dyns[i].body, body)) return i;
+    }
+    return -1;
+}
+
+void App::UpdateGrenades(float dt) {
+    // Fade explosion-position flashes.
+    for (auto& f : flashes)
+        f.life -= dt;
+    flashes.erase(std::remove_if(flashes.begin(), flashes.end(),
+        [](const ExplosionFlash& f) { return f.life <= 0.0f; }), flashes.end());
+
+    // Advance explosion particles with simple ballistic motion + drag.
+    for (auto& p : particles) {
+        p.life -= dt;
+        p.pos.x += p.vel.x * dt;
+        p.pos.y += p.vel.y * dt;
+        p.pos.z += p.vel.z * dt;
+        p.vel.y += -9.0f * dt;
+        float drag = 1.0f - Clamp(dt * 3.0f, 0.0f, 0.9f);
+        p.vel.x *= drag;
+        p.vel.y *= drag;
+        p.vel.z *= drag;
+    }
+    particles.erase(std::remove_if(particles.begin(), particles.end(),
+        [](const ExplosionParticle& p) { return p.life <= 0.0f; }), particles.end());
+
+    // Tick grenade fuses. Store body ids rather than Dynamics() indices because
+    // DestroyDynamic swaps the last element into the destroyed slot.
+    for (int i = 0; i < (int)grenades.size(); ) {
+        GrenadeEnt& g = grenades[i];
+        g.timer -= dt;
+        int idx = FindDynamicIndex(g.body);
+        if (idx < 0) {
+            // The grenade body no longer exists (e.g. it was destroyed by
+            // another explosion); drop the tracker without detonating.
+            grenades[i] = grenades.back();
+            grenades.pop_back();
+            continue;
+        }
+        if (g.timer <= 0.0f) {
+            b3Vec3 center = b3Body_GetPosition(g.body);
+            physics.DestroyDynamic(idx);
+            grenades[i] = grenades.back();
+            grenades.pop_back();
+            ExplodeGrenade(center);
+            continue;
+        }
+        i++;
+    }
+}
+
+void App::ExplodeGrenade(const b3Vec3& center) {
+    float3 c = { center.x, center.y, center.z };
+    const float radius = kExplosionRadius;
+    const float radiusSq = radius * radius;
+    int r = (int)ceilf(radius);
+
+    // Convert every solid block inside the blast sphere into a rigid body.
+    // Bedrock is intentionally indestructible. The voxel grid is edited without
+    // syncing the chunk collider, then each touched chunk is synced once below.
+    std::unordered_set<uint64_t> touched;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                float distSq = (float)(dx * dx + dy * dy + dz * dz);
+                if (distSq > radiusSq) continue;
+                int x = (int)floorf(c.x) + dx;
+                int y = (int)floorf(c.y) + dy;
+                int z = (int)floorf(c.z) + dz;
+                uint8_t b = world.GetBlock(x, y, z);
+                if (!IsSolidBlock(b) || b == B_Bedrock) continue;
+                world.SetBlockNoSync(x, y, z, B_Air);
+                physics.SpawnFallingBlock(x, y, z, b);
+
+                // Debris should tumble when blasted; remove the axis locks that
+                // CreateDynamicCube applies for ordinary support-failure blocks.
+                int idx = (int)physics.Dynamics().size() - 1;
+                b3BodyId body = physics.Dynamics()[idx].body;
+                b3MotionLocks locks = { false, false, false, false, false, false };
+                b3Body_SetMotionLocks(body, locks);
+
+                int ccx = (int)floorf((float)x / CHUNK_X);
+                int ccz = (int)floorf((float)z / CHUNK_Z);
+                touched.insert(World::Key(ccx, ccz));
+            }
+        }
+    }
+
+    // Rebuild the static collider exactly once for every chunk that lost blocks.
+    for (uint64_t key : touched) {
+        auto it = world.chunks.find(key);
+        if (it != world.chunks.end())
+            physics.SyncChunk(*it->second);
+    }
+
+    // Rebuild the affected chunk meshes immediately so the crater appears this
+    // frame. The flying debris is then clearly visible instead of being hidden
+    // behind stale voxel geometry until the next incremental mesh rebuild.
+    for (uint64_t key : touched) {
+        auto it = world.chunks.find(key);
+        if (it != world.chunks.end()) {
+            Chunk& ch = *it->second;
+            if (world.NeighborsReady(ch.cx, ch.cz)) {
+                world.BuildChunkMesh(ch);
+                ch.dirty = false;
+            }
+        }
+    }
+    world.BuildDirtyRegions();
+
+    // Radial blast impulse applied to every dynamic body (including the debris
+    // that was just spawned), so blocks are flung away from the explosion
+    // center with a visible, chaotic punch. The velocities are deliberately
+    // high (40+ m/s) so the debris arcs through the air instead of just
+    // crumbling in place.
+    const auto& dyns = physics.Dynamics();
+    auto rand01 = []() { return (float)rand() / (float)RAND_MAX; };
+    for (const auto& d : dyns) {
+        b3Vec3 p = b3Body_GetPosition(d.body);
+        float dx = p.x - c.x;
+        float dy = p.y - c.y;
+        float dz = p.z - c.z;
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (dist > radius * 1.8f) continue;
+
+        float3 dir;
+        if (dist < 0.05f) {
+            dir = { 0.0f, 1.0f, 0.0f };
+        } else {
+            dir = { dx / dist, dy / dist, dz / dist };
+        }
+        float falloff = 1.0f - Clamp(dist / (radius * 1.8f), 0.0f, 1.0f);
+        float power = 92.0f;
+        float upBias = 36.0f;
+        float minUp = 44.0f;
+        // Random speed spread so blocks don't all fly in a perfect sphere.
+        float spread = 0.8f + 0.4f * rand01();
+        b3Vec3 vel = {
+            dir.x * power * falloff * spread,
+            dir.y * power * falloff * spread + upBias * falloff,
+            dir.z * power * falloff * spread
+        };
+        // The grenade usually explodes on the ground. A purely radial impulse
+        // would shove the lower half of the blast sphere DOWN into the ground,
+        // which reads as "no explosion". Force every piece to have a strong
+        // upward component so the whole debris cloud visibly erupts into the
+        // air, then let gravity arc it back down.
+        if (vel.y < minUp * falloff)
+            vel.y = minUp * falloff;
+        // Near-vertical pieces (directly above/below the charge) also need a
+        // little random horizontal scatter, otherwise they just pop straight up
+        // and fall back into the same hole.
+        if (fabsf(dir.x) + fabsf(dir.z) < 0.25f) {
+            vel.x += (rand01() - 0.5f) * 28.0f * falloff;
+            vel.z += (rand01() - 0.5f) * 28.0f * falloff;
+        }
+        b3Body_SetLinearVelocity(d.body, vel);
+
+        // Give each piece a strong tumbling spin so the explosion looks chaotic.
+        b3Vec3 spin = {
+            (dir.z - dir.y + (rand01() - 0.5f)) * 56.0f * falloff,
+            (dir.x - dir.z + (rand01() - 0.5f)) * 56.0f * falloff,
+            (dir.y - dir.x + (rand01() - 0.5f)) * 56.0f * falloff
+        };
+        b3Body_SetAngularVelocity(d.body, spin);
+        b3Body_SetAwake(d.body, true);
+    }
+
+    // A much stronger kick for the player if they are close to the blast.
+    {
+        float dx = player.pos.x - c.x;
+        float dy = (player.pos.y + player.height * 0.5f) - c.y;
+        float dz = player.pos.z - c.z;
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (dist < radius * 1.5f) {
+            float falloff = 1.0f - Clamp(dist / (radius * 1.5f), 0.0f, 1.0f);
+            player.vel.x += dx / (dist + 1e-4f) * 32.0f * falloff;
+            player.vel.z += dz / (dist + 1e-4f) * 32.0f * falloff;
+            player.vel.y += 28.0f * falloff;
+        }
+    }
+
+    // Fire/smoke particles + an explosion-position flash.
+    SpawnExplosionParticles(c);
+    {
+        ExplosionFlash f;
+        f.pos = c;
+        f.life = f.maxLife = 0.28f;
+        if (flashes.size() < 8)
+            flashes.push_back(f);
+    }
+}
+
+void App::SpawnExplosionParticles(const float3& center) {
+    // Cap the particle pool so a chain of explosions can never exhaust memory.
+    const size_t kMaxParticles = 512;
+    if (particles.size() > kMaxParticles)
+        particles.resize(kMaxParticles);
+
+    auto rand01 = []() { return (float)rand() / (float)RAND_MAX; };
+
+    for (int i = 0; i < 56; i++) {
+        ExplosionParticle p;
+        float u = rand01() * 2.0f - 1.0f;
+        float phi = rand01() * 2.0f * (float)M_PI;
+        float s = sqrtf(std::max(0.0f, 1.0f - u * u));
+        float3 dir = { s * cosf(phi), u, s * sinf(phi) };
+        float speed = 3.0f + rand01() * 9.0f;
+        p.pos = { center.x + dir.x * 0.15f, center.y + dir.y * 0.15f, center.z + dir.z * 0.15f };
+        p.vel = { dir.x * speed, dir.y * speed + 3.0f, dir.z * speed };
+        p.life = p.maxLife = 0.35f + rand01() * 0.70f;
+        p.size = 0.08f + rand01() * 0.20f;
+
+        float t = rand01();
+        if (t < 0.35f)      { p.r = 1.00f; p.g = 0.75f + rand01() * 0.25f; p.b = 0.15f; }  // bright fire
+        else if (t < 0.70f) { p.r = 1.00f; p.g = 0.35f + rand01() * 0.25f; p.b = 0.02f; }  // deep orange
+        else if (t < 0.86f) { p.r = 0.25f; p.g = 0.23f; p.b = 0.22f; }                     // dark smoke
+        else                { p.r = 1.00f; p.g = 0.95f; p.b = 0.80f; }                     // white flash
+
+        if (particles.size() < kMaxParticles)
+            particles.push_back(p);
+    }
+}
+
 void App::RunScreenshot() {
     int pcx = (int)floorf(player.pos.x / CHUNK_X);
     int pcz = (int)floorf(player.pos.z / CHUNK_Z);
@@ -617,9 +1003,10 @@ void App::RunScreenshot() {
     hit.hit = false;
 
     HeldItemTransform held;
-    ComputeHeldTransform(held, 0.0f);   // static held pose (no motion in screenshots)
+    ComputeHeldTransform(held, 0.0f, hotbar[hotbarSlot]);   // static held pose (no motion in screenshots)
 
-    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, false, false, &portals);
+    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, hotbar[hotbarSlot],
+                    false, false, nullptr, &portals);
     std::vector<uint8_t> rgba;
     if (!g_gpu.ReadBackBuffer(rgba)) {
         fprintf(stderr, "Readback failed\n");
@@ -707,9 +1094,10 @@ void App::RunPortalShot() {
     BuildScene(sc);
 
     HeldItemTransform held;
-    ComputeHeldTransform(held, 0.0f);
+    ComputeHeldTransform(held, 0.0f, hotbar[hotbarSlot]);
 
-    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, false, false, &portals);
+    renderer.Render(world, sc, hotbarSlot, hotbar, kHotbarCount, held, hotbar[hotbarSlot],
+                    false, false, nullptr, &portals);
     std::vector<uint8_t> rgba;
     if (!g_gpu.ReadBackBuffer(rgba)) {
         fprintf(stderr, "Readback failed\n");

@@ -53,6 +53,10 @@ public:
     // Forward a window message to ImGui. Returns true if ImGui handled it.
     bool WndProcHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+    // True if ImGui wants the mouse (the cursor is over an ImGui window/widget).
+    // Uses the value computed by the most recent NewFrame().
+    bool WantCaptureMouse() const;
+
     // Begin an ImGui frame and record one frame-time sample for the plot.
     void NewFrame(float frameTimeMs);
     // Build the performance panel (call between NewFrame() and Render()).

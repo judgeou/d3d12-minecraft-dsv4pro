@@ -86,8 +86,9 @@ private:
     int prevHotbarSlot = 0;
     bool running = true;
     bool mouseCaptured = false;
-    bool mouseWanted = true;   // false while a UI window (ESC/F1) is open
+    bool mouseWanted = true;   // true = game owns the mouse (hidden/clipped); false = UI owns it
     bool showPerfPanel = false;
+    bool perfPanelUiMouse = false; // perf panel is open and currently owns the mouse
     bool showSettings = false;
     float renderScale = 1.0f;  // 0.25 .. 2.0 of the window resolution
 

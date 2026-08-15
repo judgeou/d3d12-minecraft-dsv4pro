@@ -136,22 +136,40 @@ void App::CenterCursor() {
 }
 
 // ESC: toggle the performance panel. F1: toggle the game settings window.
-// While any UI window is open the cursor is released; closing the last one
-// re-captures the mouse and resumes gameplay.
+//
+// Perf-panel state machine:
+//   closed  --ESC-->  open + mouse visible (UI mode)
+//   open + mouse visible --click outside panel--> open + game controls (mouse hidden)
+//   open + game controls --ESC--> open + mouse visible
+//   open + mouse visible --ESC--> closed + game controls
+// The panel itself stays visible while the player keeps moving after the
+// outside click; it is a read-only overlay in that state.
 void App::TogglePerfPanel() {
-    showPerfPanel = !showPerfPanel;
+    if (!showPerfPanel) {
+        showPerfPanel = true;
+        perfPanelUiMouse = true;   // opening the panel shows the cursor
+    } else if (perfPanelUiMouse) {
+        showPerfPanel = false;     // ESC with the cursor visible closes the panel
+        perfPanelUiMouse = false;
+    } else {
+        perfPanelUiMouse = true;   // ESC while playing shows the cursor again
+    }
     UpdateMouseCapture();
-    if (showPerfPanel) CenterCursor();   // cursor reappears at the window center
+    if (!mouseWanted) CenterCursor();
 }
 
 void App::ToggleSettings() {
     showSettings = !showSettings;
     UpdateMouseCapture();
-    if (showSettings) CenterCursor();
+    if (!mouseWanted) CenterCursor();
 }
 
 void App::UpdateMouseCapture() {
-    if (showPerfPanel || showSettings) {
+    // The settings window always owns the mouse while it is open. The perf
+    // panel only owns it while perfPanelUiMouse is set; after an outside click
+    // the panel remains visible but the mouse returns to gameplay.
+    bool uiWantsMouse = showSettings || (showPerfPanel && perfPanelUiMouse);
+    if (uiWantsMouse) {
         mouseWanted = false;
         ReleaseMouse();
     } else {
@@ -251,9 +269,11 @@ void App::ComputeHeldTransform(HeldItemTransform& out, float dt) {
 void App::HandleInput() {
     input = InputState();
 
-    // While a UI window (perf panel / settings) is open the cursor is free and
-    // the game ignores input (the world keeps streaming, so panels read live values).
-    if (showPerfPanel || showSettings) {
+    // While a UI mode is active (settings, or the perf panel with the cursor
+    // visible) the game ignores input. After an outside click the perf panel
+    // stays visible but the mouse is captured again, so this branch no longer
+    // applies and gameplay continues with the panel as a read-only overlay.
+    if (showSettings || (showPerfPanel && perfPanelUiMouse)) {
         auto keyDown = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
         mouseDX = 0; mouseDY = 0;
         wheelDelta = 0;
@@ -1055,6 +1075,23 @@ LRESULT CALLBACK App::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
     case WM_MOUSEWHEEL:
         if (s_app) s_app->OnWheel(GET_WHEEL_DELTA_WPARAM(wParam));
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+        // Perf panel is open with the cursor visible: a click outside ImGui
+        // returns the mouse to gameplay while the panel stays on screen.
+        // Clicks on the panel itself stay in UI mode (e.g. hovering/clicking
+        // the panel keeps the cursor free).
+        if (s_app && s_app->showPerfPanel && s_app->perfPanelUiMouse &&
+            !s_app->showSettings && !s_app->debugUI.WantCaptureMouse()) {
+            s_app->perfPanelUiMouse = false;
+            // Consume this click so it doesn't immediately break/place a block
+            // on the first frame after the mouse is recaptured.
+            s_app->prevL = true;
+            s_app->prevR = true;
+            s_app->UpdateMouseCapture();
+        }
         return 0;
     case WM_KEYDOWN:
         // Only act on the initial press (ignore key auto-repeat, bit 30).

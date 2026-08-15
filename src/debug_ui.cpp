@@ -128,6 +128,11 @@ bool DebugUI::WndProcHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     return ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam) != 0;
 }
 
+bool DebugUI::WantCaptureMouse() const {
+    if (!initialized || ImGui::GetCurrentContext() == nullptr) return false;
+    return ImGui::GetIO().WantCaptureMouse;
+}
+
 void DebugUI::NewFrame(float frameTimeMs) {
     if (!initialized) return;
     ImGui_ImplWin32_NewFrame();
@@ -143,9 +148,11 @@ void DebugUI::Draw(const DebugStats& s) {
 
     ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_FirstUseEver);
     ImGui::Begin("性能面板 Performance", nullptr,
-                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
+                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize |
+                 ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize);
 
-    ImGui::Text("按 ESC 关闭面板");
+    ImGui::Text("点击面板外恢复游戏控制");
+    ImGui::Text("ESC: 切换鼠标 / 关闭面板");
     ImGui::Separator();
 
     // --- Timing ---
